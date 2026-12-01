@@ -54,14 +54,14 @@ def _add_transcript_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--lang",
         default=None,
-        help="可选：主语音语言代码（如 rus / eng / zho / jpn，ElevenLabs Scribe 与 Whisper 生效）",
+        help="可选：主语音语言代码（如 rus / eng / zho / jpn，ElevenLabs Scribe、OpenAI gpt-transcribe 与 Whisper 生效）",
     )
     p.add_argument(
         "--secondary-lang",
         action="append",
         default=[],
         metavar="CODE",
-        help="可选：次语言代码（可重复，仅 ElevenLabs scribe_v3 混语场景生效，如 --secondary-lang eng）",
+        help="可选：次语言代码（可重复，ElevenLabs scribe_v3 与 OpenAI gpt-transcribe 混语场景生效，如 --secondary-lang eng）",
     )
     p.add_argument(
         "--keyterm",
@@ -93,14 +93,20 @@ def _add_transcript_common_args(p: argparse.ArgumentParser) -> None:
         "--ref-transcript-model",
         dest="ref_model",
         default=None,
-        help="可选：临时启用双 ASR 并指定参考转录模型（如 gemini-3.5-transcribe；也可在 config/defaults.yaml 中配置 ref_enabled: true）",
+        help="可选：临时启用双 ASR 并指定参考转录模型（如 openai/gpt-transcribe 或 gemini-3.5-transcribe；不改主轨时间轴）",
     )
     p.add_argument(
         "--ref-provider",
         "--ref-transcript-provider",
         dest="ref_provider",
         default=None,
-        help="可选：覆盖双 ASR 参考转录厂商（如 gemini / elevenlabs）",
+        help="可选：覆盖双 ASR 参考转录厂商（如 openai / gemini / elevenlabs）",
+    )
+    p.add_argument(
+        "--ref-max-chunk-seconds",
+        type=float,
+        default=None,
+        help="可选：无时间轴参考模型（如 openai/gpt-transcribe）静音窗口上限秒数（默认 300s，上限 540s）",
     )
     p.add_argument(
         "--no-ref-transcript",
@@ -256,6 +262,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="覆盖语音转写模型（默认 elevenlabs/scribe_v3；支持 provider/model 前缀，如 gemini/gemini-3.5-transcribe）",
     )
     _add_transcript_common_args(tr_parser)
+    tr_parser.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="可选：向无时间轴参考轨（如 gpt-transcribe）注入上下文提示变量（如 --var streamer=GPK --var hero=Huskar）",
+    )
+    tr_parser.add_argument(
+        "--glossary",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="可选：附加外部术语表 YAML（用于免费关键词提示参考轨如 gpt-transcribe，不传给 ElevenLabs）",
+    )
     tr_parser.add_argument(
         "--no-cache",
         dest="use_cache",
@@ -602,6 +622,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.input).resolve(),
             defaults_path=defaults_path,
             profile_name=args.profile,
+            vars_list=args.var,
+            extra_glossaries=args.glossary,
             output_path=Path(args.output).resolve() if args.output else None,
             ref_output_path=Path(args.ref_output).resolve() if args.ref_output else None,
             words_output_path=Path(args.words_output).resolve() if args.words_output else None,
@@ -612,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             ref_enabled_override=args.ref_enabled,
             ref_provider_override=args.ref_provider,
             ref_model_override=args.ref_model,
+            ref_max_chunk_seconds_override=args.ref_max_chunk_seconds,
             max_chunk_seconds_override=args.max_chunk_seconds,
             language_override=args.lang,
             secondary_languages_override=args.secondary_lang or None,
@@ -656,6 +679,8 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.input).resolve(),
                 defaults_path=defaults_path,
                 profile_name=args.profile,
+                vars_list=args.var,
+                extra_glossaries=args.glossary,
                 output_path=Path(args.srt_output).resolve() if args.srt_output else None,
                 ref_output_path=Path(args.ref_srt_output).resolve() if args.ref_srt_output else None,
                 words_output_path=words_out,
@@ -666,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
                 ref_enabled_override=args.ref_enabled,
                 ref_provider_override=args.ref_provider,
                 ref_model_override=args.ref_model,
+                ref_max_chunk_seconds_override=args.ref_max_chunk_seconds,
                 max_chunk_seconds_override=args.max_chunk_seconds,
                 language_override=args.lang,
                 secondary_languages_override=args.secondary_lang or None,

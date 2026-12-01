@@ -44,8 +44,10 @@ from src.resegment import resegment_words_with_llm
 from src.srt import (
     SrtCue,
     align_reference_srt,
+    align_reference_windows,
     append_srt_cues,
     find_sidecar_words_json,
+    is_windowed_reference_srt,
     load_words_json,
     parse_srt,
     polish_srt_timing,
@@ -469,6 +471,7 @@ def build_enhanced_system_prompt(
     auto_context_section: str = "",
     allow_merge: bool = False,
     has_alt_asr: bool = False,
+    has_alt_asr_windows: bool = False,
 ) -> str:
     """Append optional Pass-0 context, semantic fragment merging, and dual-ASR disambiguation rules."""
     parts = [base_prompt.rstrip()]
@@ -493,6 +496,21 @@ def build_enhanced_system_prompt(
             "- Treat `subtitles` as the authoritative timeline and wording baseline; use `alt_asr` ONLY to disambiguate "
             "phonetic typos, proper nouns, hero/item names, or slang in `subtitles` (and record confirmed fixes in `corrected_src`).\n"
             "- NEVER drop a cue simply because `alt_asr` has no entry for that `id`."
+        )
+    if has_alt_asr_windows:
+        parts.append(
+            "### Dual-ASR Window Reference Disambiguation\n"
+            "- Input JSON may include `alt_asr_windows` (`[{\"cue_range\": [start_id, end_id], \"text\": \"...\"}]`), "
+            "providing an independent higher-accuracy untimestamped verbatim transcript covering each consecutive range of `subtitles` "
+            "(boundary windows marked `\"partial\": true` may include extra sentences before `start_id` or after `end_id` for context only).\n"
+            "- Treat `subtitles` as the SOLE authoritative timeline and cue segmentation: NEVER invent new cue IDs, shift boundaries, "
+            "or bleed neighboring sentences into a single cue's `corrected_src` unless explicitly merging connected IDs from `mergeable_pairs`.\n"
+            "- Walk through each cue in `subtitles` sequentially alongside the matching prose in `alt_asr_windows` to fix phonetic ASR typos, "
+            "misheard proper nouns, hero/item names, slang, or garbled phrases; whenever you fix a cue, record the corrected original phrase "
+            "in the 3rd tuple element `corrected_src` and translate the corrected meaning.\n"
+            "- Only when `alt_asr_windows` explicitly prints an inaudible marker (e.g. `[неразборчиво]` / `[inaudible]`) at a garbled word, "
+            "avoid hallucinating the masked word; NEVER output placeholders like `[听不清]` for normal cues merely because they are absent from `alt_asr_windows`.\n"
+            "- NEVER drop a cue simply because it is missing from `alt_asr_windows`."
         )
     return "\n\n".join(parts)
 
@@ -899,6 +917,7 @@ class SubtitleTranslator:
         max_merge_gap: float = 1.8,
         max_merge_duration: float = 6.5,
         ref_asr_map: Mapping[int, str] | None = None,
+        ref_windows: list[SrtCue] | None = None,
         repair_missing: bool = True,
     ) -> tuple[list[dict[str, Any]], str, str, int]:
         """Translate one batch and return ordered cue entries (with optional merges, alt_asr, self-repair & cache)."""
@@ -918,6 +937,10 @@ class SubtitleTranslator:
             batch_alt = {str(c.id): ref_asr_map[c.id] for c in batch if c.id in ref_asr_map}
             if batch_alt:
                 payload_obj["alt_asr"] = batch_alt
+        if ref_windows:
+            batch_windows = align_reference_windows(batch, ref_windows)
+            if batch_windows:
+                payload_obj["alt_asr_windows"] = batch_windows
 
         user_prompt = json.dumps(payload_obj, ensure_ascii=False)
         prefix = f"[{batch_label}] " if batch_label else ""
@@ -1001,6 +1024,10 @@ class SubtitleTranslator:
                 miss_alt = {str(c.id): ref_asr_map[c.id] for c in missing_cues if c.id in ref_asr_map}
                 if miss_alt:
                     repair_payload["alt_asr"] = miss_alt
+            if ref_windows:
+                miss_windows = align_reference_windows(missing_cues, ref_windows)
+                if miss_windows:
+                    repair_payload["alt_asr_windows"] = miss_windows
             try:
                 rep_res, rep_spec, rep_elapsed = self._call_json_with_fallback(
                     system_prompt=system_prompt,
@@ -1151,6 +1178,7 @@ class SubtitleTranslator:
         max_merge_gap: float = 1.8,
         max_merge_duration: float = 6.5,
         ref_asr_map: Mapping[int, str] | None = None,
+        ref_windows: list[SrtCue] | None = None,
         polish_timing: bool = False,
         auto_context: bool = False,
         profile_hint: str = "",
@@ -1169,6 +1197,7 @@ class SubtitleTranslator:
             auto_context_section=auto_ctx_section,
             allow_merge=allow_merge,
             has_alt_asr=bool(ref_asr_map),
+            has_alt_asr_windows=bool(ref_windows),
         )
 
         batches = split_cues_by_gaps(cues, max_per_batch=max_cues_per_batch)
@@ -1191,6 +1220,7 @@ class SubtitleTranslator:
                 max_merge_gap=max_merge_gap,
                 max_merge_duration=max_merge_duration,
                 ref_asr_map=ref_asr_map,
+                ref_windows=ref_windows,
                 repair_missing=repair_missing,
             )
             batch_out: list[tuple[float, float, list[str]]] = []
@@ -1519,9 +1549,21 @@ def translate_srt(
     if not cues:
         raise ValueError(f"字幕文件为空或格式无效: {input_path}")
 
-    ref_asr_map: dict[int, str] = align_reference_srt(cues, ref_cues) if ref_cues else {}
+    ref_asr_map: dict[int, str] = {}
+    ref_windows: list[SrtCue] = []
+    if ref_cues:
+        if is_windowed_reference_srt(cues, ref_cues):
+            ref_windows = ref_cues
+        else:
+            ref_asr_map = align_reference_srt(cues, ref_cues)
     batches = split_cues_by_gaps(cues, max_per_batch=max_per_batch)
-    ref_suffix = f" | 双ASR参考={ref_srt_path.name}({len(ref_asr_map)}处差异)" if ref_srt_path is not None else ""
+    if ref_srt_path is not None:
+        if ref_windows:
+            ref_suffix = f" | 双ASR无时间轴参考={ref_srt_path.name}({len(ref_windows)}窗口)"
+        else:
+            ref_suffix = f" | 双ASR参考={ref_srt_path.name}({len(ref_asr_map)}处差异)"
+    else:
+        ref_suffix = ""
     print(
         f"待译字幕: {input_path.name}（共 {len(cues)} 条，按静音间隙分为 {len(batches)} 批：{[len(b) for b in batches]}{ref_suffix}）",
         flush=True,
@@ -1538,6 +1580,7 @@ def translate_srt(
         max_merge_gap=max_merge_gap,
         max_merge_duration=max_merge_duration,
         ref_asr_map=ref_asr_map or None,
+        ref_windows=ref_windows or None,
         polish_timing=polish_timing,
         auto_context=auto_context,
         profile_hint=profile.description or profile.name,

@@ -66,6 +66,7 @@ class TranscribeChunkResult:
     words: list[TranscribedWord]
     usage_summary: str = ""
     raw_response: dict[str, Any] = field(default_factory=dict)
+    text: str = ""
 
 
 @dataclass
@@ -198,12 +199,20 @@ def parse_json_response_text(raw_text: str, *, provider_name: str = "API") -> di
 
 
 class TranscribeProvider(ABC):
-    """Speech-to-text provider interface returning native word-level timestamps."""
+    """Speech-to-text provider interface returning native word-level timestamps (or untimestamped reference text)."""
 
     max_chunk_bytes: int | None = None
 
     def __init__(self, settings: ProviderSettings) -> None:
         self.settings = settings
+
+    def supports_word_timestamps(self, model: str) -> bool:
+        """Return True if `model` provides native word/segment timestamps suitable for primary SRT timing."""
+        return True
+
+    def supports_free_keywords(self, model: str) -> bool:
+        """Return True if `model` accepts free domain keyword biasing without per-term billing surcharges."""
+        return False
 
     @abstractmethod
     def transcribe_chunk(
@@ -216,7 +225,7 @@ class TranscribeProvider(ABC):
         sleep_fn: Callable[[float], None] = time.sleep,
         progress_fn: Callable[[str], None] | None = None,
     ) -> TranscribeChunkResult:
-        """Transcribe a single chunk audio file into chunk-local timed words."""
+        """Transcribe a single chunk audio file into chunk-local timed words (or reference text)."""
 
 
 class TranslateProvider(ABC):

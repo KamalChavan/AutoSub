@@ -26,7 +26,7 @@ providers:
 
   openai:
     protocol: "openai"
-    # 字幕翻译（推荐 gpt-6.2-sol / gpt-6-luna）及支持 verbose_json 时间戳的 Whisper 模型
+    # 字幕翻译（推荐 gpt-6.2-sol / gpt-6-luna）、无时间轴高精度双 ASR 参考轨（gpt-transcribe）及 Whisper
     api_key: ""
     api_key_envs: ["OPENAI_API_KEY"]
     api_base: "https://api.openai.com/v1"
@@ -71,7 +71,7 @@ transcript:
   max_retries: 6
   # ElevenLabs Scribe / Whisper 可选参数（Gemini 模式下自动忽略）
   language_code: ""              # 留空自动识别，如 "rus" / "eng" / "zho"
-  secondary_language_codes: []   # 仅 scribe_v3 生效，混语场景如 ["eng"]
+  secondary_language_codes: []   # 仅 scribe_v3 与 gpt-transcribe 生效，混语场景如 ["eng"]
   tag_audio_events: false        # 字幕场景默认关闭 [laughter]/[music] 等事件标签
   diarize: false                 # 开启后按说话人切换自动断句
   no_verbatim: false             # 开启后过滤口癖/填充词/结巴
@@ -80,10 +80,20 @@ transcript:
   # 是否在原语 .srt 同目录保存词级时间戳 .words.json（供后续词级语义重断句使用，默认开启）
   save_words_json: true
   # 双 ASR 参考轨开关（设为 true 后，`run` / `transcript` 仅执行一次 VAD 切片，并行调用主+参考模型，
-  # 并将参考原语字幕自动传给翻译模型做交叉仲裁；例如主轨 elevenlabs/scribe_v3 + 参考轨 gemini-3.5-transcribe）
+  # 并将参考原语字幕自动传给翻译模型做交叉纠偏；不修改主轨时间轴，支持：
+  #   - 无时间轴高精度纠错参考轨（推荐）：ref_provider: "openai", ref_model: "gpt-transcribe"
+  #   - 词级参考轨：ref_provider: "gemini", ref_model: "gemini-3.5-transcribe"）
   ref_enabled: false
-  ref_provider: ""               # 留空自动从 ref_model 推断，如 "gemini"
-  ref_model: ""                  # 如 "gemini-3.5-transcribe"
+  ref_provider: ""               # 留空自动从 ref_model 推断，如 "openai" / "gemini"
+  ref_model: ""                  # 如 "gpt-transcribe" 或 "gemini-3.5-transcribe"
+  # 仅无时间轴参考模型（如 openai/gpt-transcribe）生效：按静音间隙打包的独立参考窗口上限（秒，默认 300s ≈ 8-10 分钟直播）
+  ref_max_chunk_seconds: 300
+  # 仅支持免费关键词提示的参考模型（如 openai/gpt-transcribe）生效：自动从 Profile 术语表提取热词
+  # （绝不自动注入 ElevenLabs Scribe，避免触发 ElevenLabs +25% keyterms 加价）
+  ref_glossary_keywords: true
+  ref_max_keywords: 300
+  ref_keyterms: []               # 可选：仅传给参考轨的额外热词（不发给 ElevenLabs）
+  ref_prompt: ""                 # 可选：参考轨上下文提示（留空自动从 Profile 描述与 --var 组装）
 
 translate:
   # 默认使用的 Profile（profiles/<name>.yaml 或任意外部 YAML 路径）

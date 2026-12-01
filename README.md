@@ -11,7 +11,7 @@
 2. **多厂商高精度原生词级时间戳转写（STT）**
    - **ElevenLabs Scribe v3 / v2（默认，`elevenlabs/scribe_v3`）**：`POST /v1/speech-to-text` 原生词级时间戳，支持中/英/俄混语次语言（`--secondary-lang`）、数字格式（`--numbers-format`）、去口癖（`--no-verbatim`）、说话人分离自动断句（`--diarize`）以及按需专有名词热词（`--keyterm`）。
    - **Google Gemini（`gemini/gemini-3.5-transcribe`）**：纯 Python HTTPS 上传至 Gemini Files API 并调用 `/v1beta/interactions`（`verbatim` + 词级时间戳），自动清理远端临时文件；既可作为独立转录模型，也适合作为双 ASR 交叉仲裁参考轨。
-   - **OpenAI / OpenAI 兼容 Whisper 端点**：支持返回 `verbose_json` 词/段时间戳的兼容接口（如 `whisper-1`、Groq Whisper、自建 Faster-Whisper）；自动拒绝无时间戳的 `gpt-transcribe` 以避免字幕漂移。
+   - **OpenAI / OpenAI 兼容 STT 端点**：主轨支持返回 `verbose_json` 词/段时间戳的 Whisper 兼容接口（自动拒绝无时间戳模型作主轨以避免时间轴漂移）；**双 ASR 参考纠错轨原生支持 `openai/gpt-transcribe`**（自动注入 `languages[]`、Profile 描述/`--var` 上下文 `prompt` 与免费术语表 `keywords[]`，按静音边界打包 5 分钟窗口并行识别并缓存，**零时间轴修改**）。
    - 全程零重型第三方 SDK（仅依赖 `PyYAML` + 标准库 `urllib.request`），每段完成后实时增量落盘 `.srt`，并默认在同目录保存原时间轴词级时间戳 `.words.json`（可用 `--no-words-json` 关闭）。
 3. **Profile + 多术语表驱动字幕翻译（LLM）**
    - 内置 `default`（通用场景）与 `twitch_dota2`（Twitch 俄/英 Dota 2 直播，附带 126 全英雄与装备/机制术语表 `glossaries/dota2_ru_en_zh.yaml`），也支持传入任意外部 `.yaml` Profile 和 `--glossary` 附加术语表。
@@ -23,7 +23,9 @@
    - 支持跨厂商混排降级（如 `openai/gpt-6.2-sol,gemini/gemini-4-hydrogen`）：遇到 `503` 高负载时当前模型原地尝试 3 次再向下切换；遇到 `429` / `402` 额度耗尽时当轮直接熔断跳过。
 5. **高质量字幕增强管线（词级语义重断句 + 双 ASR 交叉仲裁 + Pass 0 + 自修复 + 排轴与折行）**
    - **词级词索引语义重断句（`.words.json`，默认有文件即自动启用）**：按长静音停顿与说话人切换划分声学语音段，仅将超长/多句/带停顿候选段以 `<id>:<word>` 形式送给 LLM 输出紧凑切分词 ID（`{"splits": ...}`），配合 1 轮越界自修复与规则兜底，**零文本篡改、零时间轴漂移**地消除 ASR 原始长难句与错位碎句（支持 `autosub resegment` 独立运行，或 `--no-resegment` 关闭）。
-   - **双 ASR 交叉仲裁**：可在 `config/defaults.yaml` 中直接开关 `transcript.ref_enabled: true`（一次 VAD 切片，并行调用主轨 `elevenlabs/scribe_v3` 与参考轨 `gemini-3.5-transcribe`），经拼写微差降噪后将有效分歧作为 `alt_asr` 喂给翻译模型仲裁纠偏。
+   - **双 ASR 交叉仲裁（支持词级参考轨 & 无时间轴高精度纠错轨）**：可在 `config/defaults.yaml` 中直接开关 `transcript.ref_enabled: true`（一次 VAD 切片，并行调用主轨 `elevenlabs/scribe_v3` 与参考轨）：
+     - **推荐方案 A（无时间轴高精度纠错轨）**：`ref_model: "openai/gpt-transcribe"` —— 严格锁定 Scribe v3 时间轴不变，按静音间隙切片 5 分钟独立窗口并行调用 `gpt-transcribe`（自动注入免费术语表 `keywords[]` + `languages[]` + `prompt`，绝不触发 ElevenLabs +25% keyterms 加价），翻译阶段自动识别窗口型 `*_ref.srt` 并通过 `alt_asr_windows` 与主字幕逐条交叉纠偏。
+     - **方案 B（词级参考轨）**：`ref_model: "gemini-3.5-transcribe"` —— 共享分段并经拼写微差降噪后将有效分歧作为 `alt_asr` 喂给翻译模型仲裁纠偏。
    - **Pass 0 全片上下文分析（`--auto-context`）**：分批翻译前通读全片提取概要、人名/外号、出场实体与高频 ASR 错词，注入固定前缀供所有批次缓存复用。
    - **漏译 ID 1 轮精确自修复（默认开启）**：检测到模型偶发漏译或无效跨间隔合并的 ID 时，复用相同系统提示（命中 Prompt Caching）仅向模型回传缺失条与邻近上下文做 1 轮精准补译，消除静默回退原文。
    - **语义碎句合并 + 确定性 CPS 排轴 + 视觉平衡折行**：前端吸收 1~2 词孤儿尾词并拦截单字异常拉伸；翻译阶段支持短停顿碎句语义合并（时间戳严格锚定原词边界）；落盘前自动执行最短驻留、CPS 读速延展与微间隙桥接（零时间轴重叠），并对超长单行译文（默认 `> 24` 等效中文字符）按标点与词边界自动视觉平衡折行。
@@ -155,13 +157,23 @@ autosub translate "elevenlabs.srt" \
   --reasoning-effort medium \
   --auto-context
 
-# 高阶：一条命令临时开启双 ASR 并行转录（默认 Scribe v3 主轨 + Gemini 参考轨）+ 仲裁翻译
+# 高阶：一条命令开启双 ASR（Scribe v3 锁定时间轴 + OpenAI gpt-transcribe 无时间轴高精度纠错轨）+ gpt-6.2-sol 翻译
+autosub run "P02_死灵龙.mp4" \
+  --profile twitch_dota2 \
+  --var streamer="GPK" --var hero="Huskar / 神灵武士" \
+  --ref-model openai/gpt-transcribe \
+  --translate-model openai/gpt-6.2-sol \
+  --reasoning-effort high \
+  --auto-context
+
+# 也支持以 Gemini 3.5 Transcribe 作为词级参考轨
 autosub run "P02_死灵龙.mp4" \
   --profile twitch_dota2 \
   --ref-transcript-model gemini-3.5-transcribe \
   --translate-model openai/gpt-6.2-sol \
-  --reasoning-effort medium \
+  --reasoning-effort high \
   --auto-context
+
 # 独立运行词级语义重断句（对已生成的 .words.json 输出零漂移原语 .srt）
 autosub resegment "P02_死灵龙.words.json" \
   --model openai/gpt-6.2-sol \
@@ -176,7 +188,9 @@ transcript:
   model: "scribe_v3"
   save_words_json: true  # 保存同目录 .words.json 词级时间戳（默认开启）
   ref_enabled: true
-  ref_model: "gemini-3.5-transcribe"
+  ref_model: "openai/gpt-transcribe"  # 或 "gemini-3.5-transcribe"
+  ref_max_chunk_seconds: 300          # 无时间轴参考轨按静音边界切分的窗口上限（秒）
+  ref_glossary_keywords: true         # 仅对免费关键词模型（如 gpt-transcribe）自动注入术语表热词
 
 translate:
   resegment: true        # 当存在 .words.json 时自动词级语义重断句（可 --no-resegment 关闭）

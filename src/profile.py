@@ -1,9 +1,10 @@
 """Profile and domain glossary loader + prompt template renderer (100% domain-agnostic)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from src.config import PROFILES_DIR, PROJECT_ROOT, load_yaml
 
@@ -224,3 +225,184 @@ def render_prompt(
         for k, v in vars_override.items():
             ctx[str(k)] = str(v)
     return profile.prompt_template.format_map(ctx).strip() + "\n"
+
+
+_PAREN_NOTE_RE = re.compile(r"\([^)]*\)")
+_KW_FORBIDDEN_RE = re.compile(r"[<>\r\n]+")
+_VAR_SPLIT_RE = re.compile(r"[/,;|]+")
+_GENERIC_VAR_SUBSTRINGS = (
+    "unknown",
+    "infer from context",
+    "general video",
+    "auto-detect",
+)
+
+
+def _clean_stt_keyword(raw: str) -> str:
+    cleaned = _PAREN_NOTE_RE.sub("", str(raw or ""))
+    cleaned = _KW_FORBIDDEN_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_CJK_LANG_PREFIXES = ("zh", "zho", "chi", "cmn", "yue", "ja", "jpn", "ko", "kor")
+
+
+def _audio_allows_cjk(audio_languages: Sequence[str] | None) -> bool:
+    langs = [str(c or "").strip().lower() for c in (audio_languages or ()) if str(c or "").strip()]
+    if not langs:
+        return True
+    return any(code.startswith(_CJK_LANG_PREFIXES) for code in langs)
+
+
+def extract_glossary_keywords(
+    glossary: Mapping[str, Mapping[str, Sequence[str]]],
+    *,
+    vars_override: Mapping[str, str] | None = None,
+    extra_terms: Sequence[str] | None = None,
+    audio_languages: Sequence[str] | None = None,
+    max_terms: int = 300,
+    min_len: int = 3,
+) -> list[str]:
+    """Extract clean, deduplicated STT hint keywords from explicit terms, runtime `--var` values, and glossaries.
+
+    Intended ONLY for reference STT models with free keyword biasing (e.g. OpenAI `gpt-transcribe`);
+    never inject auto-extracted glossary lists into surcharged providers like ElevenLabs.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    allow_cjk = _audio_allows_cjk(audio_languages)
+
+    def _add(raw: str, *, allow_short: bool = False, check_script: bool = False) -> bool:
+        if max_terms > 0 and len(out) >= max_terms:
+            return False
+        term = _clean_stt_keyword(raw)
+        if not term:
+            return True
+        if check_script and not allow_cjk and _CJK_RE.search(term):
+            return True
+        if not allow_short and len(term) < min_len:
+            return True
+        key = term.lower()
+        if key in seen:
+            return True
+        seen.add(key)
+        out.append(term)
+        return max_terms <= 0 or len(out) < max_terms
+
+    # 1. Explicit user/config keywords first
+    for term in extra_terms or ():
+        if not _add(term, allow_short=True):
+            return out
+
+    # 2. Runtime --var tokens + matched glossary entries (e.g. hero="Huskar / 神灵武士" -> хускар, хусик, huskar)
+    var_tokens: list[str] = []
+    for _k, val in (vars_override or {}).items():
+        low = str(val or "").strip().lower()
+        if not low or any(g in low for g in _GENERIC_VAR_SUBSTRINGS):
+            continue
+        for piece in _VAR_SPLIT_RE.split(str(val)):
+            tok = _clean_stt_keyword(piece)
+            if tok:
+                var_tokens.append(tok)
+                if not _add(tok, allow_short=True, check_script=True):
+                    return out
+
+    if var_tokens and glossary:
+        var_lows = [t.lower() for t in var_tokens]
+        for mapping in glossary.values():
+            for target_term, aliases in mapping.items():
+                t_low = _clean_stt_keyword(target_term).lower()
+                a_lows = [_clean_stt_keyword(a).lower() for a in aliases]
+                matched = False
+                for vl in var_lows:
+                    if len(vl) < 2:
+                        continue
+                    if (t_low and (vl == t_low or (len(t_low) >= 2 and t_low in vl) or vl in t_low)) or any(
+                        al and (vl == al or (len(al) >= 3 and al in vl)) for al in a_lows
+                    ):
+                        matched = True
+                        break
+                if matched:
+                    for alias in aliases:
+                        if not _add(alias, allow_short=False):
+                            return out
+
+    # 3. Round-robin across glossary sections so all categories (items, slang, roles, heroes) are represented
+    if glossary:
+        primary_queues: list[list[str]] = []
+        secondary_queues: list[list[str]] = []
+        for mapping in glossary.values():
+            p_list: list[str] = []
+            s_list: list[str] = []
+            for aliases in mapping.values():
+                cleaned_aliases = [_clean_stt_keyword(a) for a in aliases]
+                eligible = [a for a in cleaned_aliases if len(a) >= min_len]
+                if not eligible:
+                    continue
+                p_list.append(eligible[0])
+                for extra in eligible[1:]:
+                    if len(extra) >= max(min_len, 4):
+                        s_list.append(extra)
+            if p_list:
+                primary_queues.append(p_list)
+            if s_list:
+                secondary_queues.append(s_list)
+
+        for queues in (primary_queues, secondary_queues):
+            idx = 0
+            while queues:
+                progressed = False
+                for q in queues:
+                    if idx < len(q):
+                        progressed = True
+                        if not _add(q[idx], allow_short=False):
+                            return out
+                if not progressed:
+                    break
+                idx += 1
+
+    return out
+
+
+def build_reference_stt_prompt(
+    profile: ProfileConfig | None,
+    *,
+    vars_override: Mapping[str, str] | None = None,
+    explicit_prompt: str = "",
+    max_chars: int = 600,
+) -> str:
+    """Assemble a concise domain-context prompt for reference STT models (e.g. `gpt-transcribe`)."""
+    raw_explicit = re.sub(r"\s+", " ", str(explicit_prompt or "")).strip()
+    if raw_explicit:
+        return raw_explicit[:max_chars].strip()
+    if profile is None:
+        return ""
+
+    parts: list[str] = []
+    if profile.description:
+        parts.append(profile.description.strip())
+
+    merged_vars = dict(profile.default_vars)
+    if vars_override:
+        for k, v in vars_override.items():
+            if str(v).strip():
+                merged_vars[str(k)] = str(v).strip()
+
+    meta_items: list[str] = []
+    for k, v in merged_vars.items():
+        val = str(v or "").strip()
+        if not val or any(g in val.lower() for g in _GENERIC_VAR_SUBSTRINGS):
+            continue
+        meta_items.append(f"{k}: {val}")
+    if meta_items:
+        parts.append("; ".join(meta_items))
+
+    joined = ". ".join(p.rstrip(".") for p in parts if p).strip()
+    if joined and not joined.endswith("."):
+        joined += "."
+    if max_chars > 0 and len(joined) > max_chars:
+        cut = joined[:max_chars].rsplit(" ", 1)[0].strip()
+        joined = cut or joined[:max_chars].strip()
+    return joined
+

@@ -1,9 +1,10 @@
-"""OpenAI provider adapters: Responses API & Chat Completions translation + timestamped Whisper-compatible STT."""
+"""OpenAI provider adapters: Responses API & Chat Completions translation + Whisper / gpt-transcribe STT."""
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from src.http_client import ProviderApiError, post_json, post_multipart
 from src.providers.base import (
@@ -17,12 +18,36 @@ from src.providers.base import (
     parse_json_response_text,
 )
 
+DEFAULT_OPENAI_REF_TRANSCRIBE_MODEL = "gpt-transcribe"
+
 _UNTIMESTAMPED_STT_MODELS = (
     "gpt-transcribe",
     "gpt-live-transcribe",
     "gpt-4o-transcribe",
     "gpt-4o-mini-transcribe",
 )
+_GPT_TRANSCRIBE_PREFIXES = (
+    "gpt-transcribe",
+    "gpt-live-transcribe",
+)
+_ISO639_3_TO_1: dict[str, str] = {
+    "afr": "af", "alb": "sq", "sqi": "sq", "ara": "ar", "arm": "hy", "hye": "hy",
+    "aze": "az", "bel": "be", "ben": "bn", "bos": "bs", "bul": "bg", "bur": "my",
+    "mya": "my", "cat": "ca", "ces": "cs", "cze": "cs", "chi": "zh", "cmn": "zh",
+    "zho": "zh", "yue": "zh", "dan": "da", "deu": "de", "ger": "de", "dut": "nl",
+    "nld": "nl", "ell": "el", "gre": "el", "eng": "en", "est": "et", "fas": "fa",
+    "per": "fa", "fil": "tl", "tgl": "tl", "fin": "fi", "fra": "fr", "fre": "fr",
+    "geo": "ka", "kat": "ka", "guj": "gu", "heb": "he", "hin": "hi", "hrv": "hr",
+    "hun": "hu", "ice": "is", "isl": "is", "ind": "id", "ita": "it", "jpn": "ja",
+    "kan": "kn", "kaz": "kk", "khm": "km", "kor": "ko", "lav": "lv", "lit": "lt",
+    "mac": "mk", "mkd": "mk", "mal": "ml", "mar": "mr", "may": "ms", "msa": "ms",
+    "mon": "mn", "nep": "ne", "nor": "no", "nob": "nb", "nno": "nn", "pan": "pa",
+    "pol": "pl", "por": "pt", "ron": "ro", "rum": "ro", "rus": "ru", "sin": "si",
+    "slk": "sk", "slo": "sk", "slv": "sl", "spa": "es", "srp": "sr", "swa": "sw",
+    "swe": "sv", "tam": "ta", "tel": "te", "tha": "th", "tur": "tr", "ukr": "uk",
+    "urd": "ur", "uzb": "uz", "vie": "vi",
+}
+_FORBIDDEN_KEYWORD_CHARS_RE = re.compile(r"[<>\r\n]+")
 _NO_NONE_REASONING_PREFIXES = (
     "gpt-6.2-sol",
     "gpt-6.2-astra",
@@ -277,8 +302,89 @@ def extract_whisper_verbose_words(resp: dict[str, Any]) -> list[TranscribedWord]
     return words
 
 
+def is_untimestamped_stt_model(model: str) -> bool:
+    """Return True if the OpenAI STT model returns text only without word/segment timestamps."""
+    bare = _bare_model_id(model)
+    return any(bare == m or bare.startswith(f"{m}-") for m in _UNTIMESTAMPED_STT_MODELS)
+
+
+def is_gpt_transcribe_model(model: str) -> bool:
+    """Return True if the model belongs to OpenAI's `gpt-transcribe` family (`languages[]` + free `keywords[]`)."""
+    bare = _bare_model_id(model)
+    return any(bare == m or bare.startswith(f"{m}-") for m in _GPT_TRANSCRIBE_PREFIXES)
+
+
+def normalize_openai_language_code(code: str) -> str:
+    """Normalize ISO-639-3 / BCP-47 language codes (e.g. `rus`, `eng`, `zh_CN`) for OpenAI STT APIs."""
+    raw = (code or "").strip().lower().replace("_", "-")
+    if not raw:
+        return ""
+    if raw in _ISO639_3_TO_1:
+        return _ISO639_3_TO_1[raw]
+    if "-" in raw:
+        prefix, rest = raw.split("-", 1)
+        mapped = _ISO639_3_TO_1.get(prefix, prefix)
+        # Keep short regional tags like zh-cn / zh-tw / pt-br; collapse redundant 3-letter prefix
+        if len(mapped) == 2 and rest and len(rest) <= 4 and rest.isalnum():
+            return f"{mapped}-{rest}" if mapped in ("zh", "pt", "es", "en", "fr") else mapped
+        return mapped
+    return raw
+
+
+def sanitize_openai_keywords(keywords: Sequence[str], *, max_terms: int = 300) -> list[str]:
+    """Sanitize `keywords[]` for OpenAI `gpt-transcribe` (single-line, no `<`, `>`, CR, or LF; deduplicated)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in keywords:
+        cleaned = _FORBIDDEN_KEYWORD_CHARS_RE.sub(" ", str(raw or ""))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if max_terms > 0 and len(out) >= max_terms:
+            break
+    return out
+
+
+def sanitize_openai_prompt(prompt: str, *, max_chars: int = 800) -> str:
+    """Sanitize and length-cap an OpenAI STT prompt string so the request is never rejected."""
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(prompt or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cut = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+        cleaned = cut or cleaned[:max_chars].strip()
+    return cleaned
+
+
+def _extract_detected_languages(resp: dict[str, Any]) -> str:
+    langs_raw = resp.get("languages")
+    codes: list[str] = []
+    if isinstance(langs_raw, list):
+        for item in langs_raw:
+            if isinstance(item, dict):
+                code = str(item.get("code") or item.get("language") or "").strip()
+            else:
+                code = str(item or "").strip()
+            if code and code not in codes:
+                codes.append(code)
+    if codes:
+        return ",".join(codes)
+    single = str(resp.get("language") or "").strip()
+    return single or "auto"
+
+
 class OpenAICompatTranscribeProvider(TranscribeProvider):
-    """OpenAI-compatible `/v1/audio/transcriptions` adapter for models returning native `verbose_json` timestamps."""
+    """OpenAI-compatible `/v1/audio/transcriptions` adapter.
+
+    - Primary mode (default): requires native `verbose_json` word/segment timestamps (rejects untimestamped models).
+    - Reference mode (`options={"allow_untimestamped": True}`): supports `gpt-transcribe` (with `languages[]`,
+      free `keywords[]`, and `prompt`) and `gpt-4o-transcribe` as untimestamped reference tracks without mutating
+      the primary SRT timeline.
+    """
 
     max_chunk_bytes = 24 * 1024 * 1024  # 24 MB headroom below OpenAI/Groq 25 MB upload limit
 
@@ -291,6 +397,12 @@ class OpenAICompatTranscribeProvider(TranscribeProvider):
         super().__init__(settings)
         self.multipart_fn = multipart_fn or post_multipart
 
+    def supports_word_timestamps(self, model: str) -> bool:
+        return not is_untimestamped_stt_model(model)
+
+    def supports_free_keywords(self, model: str) -> bool:
+        return is_gpt_transcribe_model(model)
+
     def transcribe_chunk(
         self,
         audio_path: Path,
@@ -301,28 +413,62 @@ class OpenAICompatTranscribeProvider(TranscribeProvider):
         sleep_fn: Callable[[float], None] = time.sleep,
         progress_fn: Callable[[str], None] | None = None,
     ) -> TranscribeChunkResult:
-        bare = _bare_model_id(model)
-        if any(bare == m or bare.startswith(f"{m}-") for m in _UNTIMESTAMPED_STT_MODELS):
+        opts = options or {}
+        untimestamped = is_untimestamped_stt_model(model)
+        allow_untimestamped = bool(opts.get("allow_untimestamped", False))
+
+        if untimestamped and not allow_untimestamped:
             raise ValueError(
-                f"模型 `{model}` 不提供原生词级/段级时间戳，暂不适用于高精度字幕转录；"
-                "请改用 `elevenlabs/scribe_v3`、`gemini/gemini-3.5-transcribe` 或支持 `verbose_json` 时间戳的 Whisper 兼容模型。"
+                f"模型 `{model}` 不提供原生词级/段级时间戳，暂不适用于主轨字幕转录；"
+                "请继续使用 `elevenlabs/scribe_v3`、`gemini/gemini-3.5-transcribe` 或支持 `verbose_json` 时间戳的 Whisper 兼容模型作为主轨，"
+                f"并将 `{model}` 用作双 ASR 参考纠错轨（`--ref-model openai/{model}`）。"
             )
 
-        opts = options or {}
         api_base = (self.settings.api_base or "https://api.openai.com/v1").rstrip("/")
         url = f"{api_base}/audio/transcriptions"
-        fields: list[tuple[str, str]] = [
-            ("model", model),
-            ("response_format", "verbose_json"),
-            ("timestamp_granularities[]", "word"),
-            ("timestamp_granularities[]", "segment"),
-        ]
-        lang_code = str(opts.get("language_code") or "").strip()
-        if lang_code:
-            fields.append(("language", lang_code))
-        prompt = str(opts.get("prompt") or "").strip()
-        if prompt:
-            fields.append(("prompt", prompt))
+
+        if untimestamped:
+            fields: list[tuple[str, str]] = [
+                ("model", model),
+                ("response_format", "json"),
+            ]
+            if is_gpt_transcribe_model(model):
+                raw_langs: list[str] = []
+                primary_lang = str(opts.get("language_code") or "").strip()
+                if primary_lang:
+                    raw_langs.append(primary_lang)
+                for sec in opts.get("secondary_language_codes") or []:
+                    if str(sec).strip():
+                        raw_langs.append(str(sec).strip())
+                seen_langs: set[str] = set()
+                for raw_code in raw_langs:
+                    norm = normalize_openai_language_code(raw_code)
+                    if norm and norm not in seen_langs:
+                        seen_langs.add(norm)
+                        fields.append(("languages[]", norm))
+                keywords = sanitize_openai_keywords(opts.get("keywords") or [])
+                for kw in keywords:
+                    fields.append(("keywords[]", kw))
+            else:
+                lang_code = normalize_openai_language_code(str(opts.get("language_code") or ""))
+                if lang_code:
+                    fields.append(("language", lang_code))
+            prompt = sanitize_openai_prompt(str(opts.get("prompt") or ""))
+            if prompt:
+                fields.append(("prompt", prompt))
+        else:
+            fields = [
+                ("model", model),
+                ("response_format", "verbose_json"),
+                ("timestamp_granularities[]", "word"),
+                ("timestamp_granularities[]", "segment"),
+            ]
+            lang_code = normalize_openai_language_code(str(opts.get("language_code") or ""))
+            if lang_code:
+                fields.append(("language", lang_code))
+            prompt = sanitize_openai_prompt(str(opts.get("prompt") or ""))
+            if prompt:
+                fields.append(("prompt", prompt))
 
         headers = dict(self.settings.extra_headers)
         if self.settings.api_key:
@@ -342,6 +488,13 @@ class OpenAICompatTranscribeProvider(TranscribeProvider):
                     timeout=timeout,
                     provider_name=self.settings.name,
                 )
+                if untimestamped:
+                    text = str(resp.get("text") or "").strip()
+                    lang = _extract_detected_languages(resp)
+                    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+                    dur = usage.get("seconds") if usage.get("seconds") is not None else resp.get("duration")
+                    summary = f"语种: {lang}" + (f" | 时长: {float(dur):.1f}s" if dur is not None else "")
+                    return TranscribeChunkResult(words=[], text=text, usage_summary=summary, raw_response=resp)
                 words = extract_whisper_verbose_words(resp)
                 lang = str(resp.get("language") or "auto")
                 dur = resp.get("duration")
