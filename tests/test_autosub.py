@@ -33,6 +33,8 @@ from src.http_client import (
 )
 from src.llm_logger import LlmRequestLogger
 from src.profile import (
+    build_reference_stt_prompt,
+    extract_glossary_keywords,
     list_profiles,
     load_glossary,
     load_profile,
@@ -60,6 +62,10 @@ from src.providers.openai import (
     OpenAICompatTranscribeProvider,
     OpenAITranslateProvider,
     extract_whisper_verbose_words,
+    is_gpt_transcribe_model,
+    is_untimestamped_stt_model,
+    normalize_openai_language_code,
+    sanitize_openai_keywords,
 )
 from src.providers.openai_compat import OpenAICompatTranslateProvider
 from src.resegment import (
@@ -72,12 +78,14 @@ from src.srt import (
     SrtCue,
     _effective_display_chars,
     align_reference_srt,
+    align_reference_windows,
     append_srt_cues,
     clamp_stretched_words,
     default_words_json_path,
     find_sidecar_words_json,
     format_srt_ts,
     group_words_to_cues,
+    is_windowed_reference_srt,
     load_words_json,
     map_word_to_original,
     parse_srt,
@@ -2128,6 +2136,440 @@ class TestWordLevelResegmentation(unittest.TestCase):
         self.assertTrue(defaults["transcript"]["save_words_json"])
         self.assertTrue(defaults["translate"]["resegment"])
         self.assertEqual(defaults["translate"]["resegment_max_cue_chars"], 28)
+
+
+class TestGptTranscribeReferenceTrack(unittest.TestCase):
+    def test_openai_language_normalization_and_keyword_sanitization(self) -> None:
+        self.assertEqual(normalize_openai_language_code("rus"), "ru")
+        self.assertEqual(normalize_openai_language_code("eng"), "en")
+        self.assertEqual(normalize_openai_language_code("zho"), "zh")
+        self.assertEqual(normalize_openai_language_code("zh_CN"), "zh-cn")
+        self.assertEqual(normalize_openai_language_code("rus-RU"), "ru")
+        self.assertEqual(normalize_openai_language_code("ja"), "ja")
+        self.assertEqual(normalize_openai_language_code(""), "")
+
+        cleaned = sanitize_openai_keywords([
+            "<bad>\nterm",
+            "Даззл",
+            "даззл",
+            "  лотус\r\n",
+            "<>",
+            "",
+            "Орбит",
+        ])
+        self.assertEqual(cleaned, ["bad term", "Даззл", "лотус", "Орбит"])
+        for kw in cleaned:
+            self.assertNotRegex(kw, r"[<>\r\n]")
+
+        dota = load_profile("twitch_dota2")
+        glossary = merge_glossaries(dota.glossaries)
+        kws = extract_glossary_keywords(
+            glossary,
+            vars_override={"streamer": "GPK", "hero": "Huskar / 神灵武士"},
+            extra_terms=["Орбит"],
+            audio_languages=["rus", "eng"],
+            max_terms=80,
+        )
+        self.assertLessEqual(len(kws), 80)
+        self.assertEqual(kws[0], "Орбит")
+        self.assertIn("GPK", kws[:5])
+        self.assertIn("Huskar", kws[:5])
+        # Chinese target translation in --var must NOT leak into Russian/English audio keywords
+        self.assertNotIn("神灵武士", kws)
+        # Matched Huskar aliases from glossary must STILL be hoisted near the front
+        self.assertIn("хускар", kws[:12])
+        self.assertIn("хусик", kws[:12])
+        # No parenthetical annotations or forbidden characters
+        for kw in kws:
+            self.assertNotIn("(", kw)
+            self.assertNotRegex(kw, r"[<>\r\n]")
+
+        prompt = build_reference_stt_prompt(
+            dota,
+            vars_override={"streamer": "GPK", "hero": "Huskar / 神灵武士"},
+        )
+        self.assertIn("Dota 2", prompt)
+        self.assertIn("streamer: GPK", prompt)
+        self.assertIn("hero: Huskar / 神灵武士", prompt)
+        self.assertNotIn("Unknown", prompt)
+
+    def test_openai_gpt_transcribe_primary_rejected_and_ref_mode_fields(self) -> None:
+        captured: list[list[tuple[str, str]]] = []
+
+        def fake_multipart(_url: str, *, fields, **_kw) -> dict:
+            captured.append(list(fields))
+            model = dict(fields).get("model", "")
+            if model == "whisper-1":
+                return {"language": "russian", "duration": 2.0, "words": [{"word": "привет", "start": 0.1, "end": 0.5}]}
+            return {
+                "text": "На Даззле бегаешь, лотос не жмётся.",
+                "languages": [{"code": "ru"}, {"code": "en"}],
+                "usage": {"type": "duration", "seconds": 293},
+            }
+
+        stt = OpenAICompatTranscribeProvider(
+            ProviderSettings(name="openai", protocol="openai", api_key="sk", api_base="https://api.openai.com/v1"),
+            multipart_fn=fake_multipart,
+        )
+        self.assertFalse(stt.supports_word_timestamps("gpt-transcribe"))
+        self.assertTrue(stt.supports_free_keywords("gpt-transcribe"))
+        self.assertFalse(stt.supports_word_timestamps("gpt-4o-transcribe"))
+        self.assertFalse(stt.supports_free_keywords("gpt-4o-transcribe"))
+        self.assertTrue(stt.supports_word_timestamps("whisper-1"))
+        self.assertFalse(stt.supports_free_keywords("whisper-1"))
+        self.assertTrue(is_untimestamped_stt_model("gpt-transcribe"))
+        self.assertTrue(is_gpt_transcribe_model("gpt-transcribe-2026-07-01"))
+
+        with tempfile.TemporaryDirectory() as td:
+            mp3 = Path(td) / "clip.mp3"
+            mp3.write_bytes(b"MP3")
+
+            # Primary mode MUST still reject untimestamped models
+            for bad in ("gpt-transcribe", "gpt-live-transcribe", "gpt-4o-transcribe"):
+                with self.assertRaises(ValueError):
+                    stt.transcribe_chunk(mp3, model=bad)
+
+            # Reference mode for gpt-transcribe: languages[], keywords[], prompt, response_format=json, NO singular language
+            res = stt.transcribe_chunk(
+                mp3,
+                model="gpt-transcribe",
+                options={
+                    "allow_untimestamped": True,
+                    "language_code": "rus",
+                    "secondary_language_codes": ["eng", "rus"],
+                    "keywords": ["Даззл", "<bad>\nлотос", "даззл"],
+                    "prompt": "Dota 2\nlivestream",
+                },
+            )
+            self.assertEqual(res.words, [])
+            self.assertEqual(res.text, "На Даззле бегаешь, лотос не жмётся.")
+            self.assertIn("ru,en", res.usage_summary)
+            self.assertIn("293.0s", res.usage_summary)
+
+            f_gpt = captured[0]
+            field_names = [k for k, _ in f_gpt]
+            self.assertNotIn("language", field_names)
+            self.assertNotIn("timestamp_granularities[]", field_names)
+            self.assertIn(("response_format", "json"), f_gpt)
+            self.assertEqual([v for k, v in f_gpt if k == "languages[]"], ["ru", "en"])
+            self.assertEqual([v for k, v in f_gpt if k == "keywords[]"], ["Даззл", "bad лотос"])
+            self.assertIn(("prompt", "Dota 2 livestream"), f_gpt)
+
+            # Reference mode for gpt-4o-transcribe: singular language, NO languages[]/keywords[]
+            res_4o = stt.transcribe_chunk(
+                mp3,
+                model="gpt-4o-transcribe",
+                options={
+                    "allow_untimestamped": True,
+                    "language_code": "rus",
+                    "secondary_language_codes": ["eng"],
+                    "keywords": ["Даззл"],
+                    "prompt": "Dota 2",
+                },
+            )
+            self.assertTrue(res_4o.text)
+            f_4o = captured[1]
+            self.assertIn(("language", "ru"), f_4o)
+            self.assertNotIn("languages[]", [k for k, _ in f_4o])
+            self.assertNotIn("keywords[]", [k for k, _ in f_4o])
+
+            # Legacy whisper-1 normalizes rus -> ru and preserves verbose_json
+            res_w = stt.transcribe_chunk(mp3, model="whisper-1", options={"language_code": "rus"})
+            self.assertEqual([w.text for w in res_w.words], ["привет"])
+            self.assertIn(("language", "ru"), captured[2])
+            self.assertIn(("response_format", "verbose_json"), captured[2])
+
+    def test_resolve_dual_asr_spec_openai_defaults_and_primary_fail_fast(self) -> None:
+        providers_cfg = get_providers_config({})
+        primary = ModelSpec(provider="elevenlabs", model="scribe_v3")
+
+        # ref_enabled=True with ref_provider="openai" (or CLI --ref-provider openai) defaults to gpt-transcribe
+        s1 = resolve_dual_asr_spec({"ref_enabled": True, "ref_provider": "openai"}, providers_cfg, primary_spec=primary)
+        self.assertIsNotNone(s1)
+        assert s1 is not None
+        self.assertEqual((s1.provider, s1.model), ("openai", "gpt-transcribe"))
+
+        s1_cli = resolve_dual_asr_spec({}, providers_cfg, primary_spec=primary, ref_provider_override="openai")
+        self.assertIsNotNone(s1_cli)
+        assert s1_cli is not None
+        self.assertEqual((s1_cli.provider, s1_cli.model), ("openai", "gpt-transcribe"))
+
+        # bare ref_model="gpt-transcribe" auto-infers openai provider
+        s2 = resolve_dual_asr_spec({"ref_enabled": True, "ref_model": "gpt-transcribe"}, providers_cfg, primary_spec=primary)
+        self.assertIsNotNone(s2)
+        assert s2 is not None
+        self.assertEqual((s2.provider, s2.model), ("openai", "gpt-transcribe"))
+
+        # Trying to use gpt-transcribe as PRIMARY fails fast BEFORE ffmpeg
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "defaults.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({"providers": {"openai": {"api_key": "sk-test"}}}),
+                encoding="utf-8",
+            )
+            media = d / "clip.wav"
+            media.write_bytes(b"RIFF")
+            with mock.patch("src.transcribe.subprocess.run") as subproc_mock:
+                with self.assertRaises(ValueError):
+                    transcribe_media_pair(media, defaults_path=cfg_path, model_override="openai/gpt-transcribe")
+                subproc_mock.assert_not_called()
+
+    def test_transcribe_media_pair_windowed_gpt_transcribe_cache_and_no_elevenlabs_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "defaults.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "providers": {
+                        "elevenlabs": {"api_key": "el-k"},
+                        "openai": {"api_key": "sk-k"},
+                    },
+                    "cache": {"enabled": True, "path": str(d / "cache.db")},
+                    "transcript": {
+                        "vad_mode": "silencedetect",
+                        "provider": "elevenlabs",
+                        "model": "scribe_v3",
+                        "ref_enabled": True,
+                        "ref_model": "openai/gpt-transcribe",
+                        "ref_max_chunk_seconds": 60,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            media = d / "match.wav"
+            media.write_bytes(b"RIFF")
+
+            el_calls: list[list[tuple[str, str]]] = []
+            oa_calls: list[list[tuple[str, str]]] = []
+
+            def fake_subproc(cmd, **_kw):
+                out_f = Path(cmd[-1])
+                # 140s of 16kHz float32 zeros
+                out_f.write_bytes(b"\x00" * (16000 * 4 * 140))
+
+            def fake_render(_pcm, ch_map, out_mp3, **_kw):
+                # Distinct bytes per chunk/window so content hashes differ cleanly
+                tag = f"{ch_map[0]['orig_start']}->{ch_map[-1]['orig_end']}".encode("utf-8")
+                out_mp3.write_bytes(b"MP3:" + tag)
+
+            def fake_el_multipart(_url, *, fields, **_kw):
+                el_calls.append(list(fields))
+                return {
+                    "language_code": "rus",
+                    "words": [
+                        {"text": "надо", "start": 1.0, "end": 1.3, "type": "word"},
+                        {"text": " ", "start": 1.3, "end": 1.35, "type": "spacing"},
+                        {"text": "за", "start": 1.35, "end": 1.6, "type": "word"},
+                    ],
+                }
+
+            def fake_oa_multipart(_url, *, fields, files, **_kw):
+                oa_calls.append(list(fields))
+                fname = files[0][1].name
+                return {
+                    "text": f"На Даззле бегаешь ({fname}). Осуждаю полностью, я его замутил.",
+                    "languages": [{"code": "ru"}],
+                    "usage": {"type": "duration", "seconds": 45},
+                }
+
+            fake_segments = [(0.0, 45.0), (50.0, 95.0), (100.0, 140.0)]
+            with (
+                mock.patch("src.transcribe.subprocess.run", side_effect=fake_subproc),
+                mock.patch("src.transcribe.detect_speech_segments_silencedetect", return_value=(fake_segments, 140.0)),
+                mock.patch("src.transcribe.render_chunk_mp3", side_effect=fake_render),
+                mock.patch("src.providers.elevenlabs.post_multipart", side_effect=fake_el_multipart),
+                mock.patch("src.providers.openai.post_multipart", side_effect=fake_oa_multipart),
+            ):
+                p_srt, r_srt = transcribe_media_pair(
+                    media,
+                    defaults_path=cfg_path,
+                    profile_name="twitch_dota2",
+                    vad_override="silencedetect",
+                    vars_list=["streamer=GPK", "hero=Huskar / 神灵武士"],
+                    output_path=d / "out.srt",
+                )
+                self.assertIsNotNone(p_srt)
+                self.assertIsNotNone(r_srt)
+                assert p_srt is not None and r_srt is not None
+
+                # Primary Scribe v3 ran in 1 chunk and MUST NOT receive glossary keyterms (+25% surcharge protection)
+                self.assertEqual(len(el_calls), 1)
+                self.assertNotIn("keyterms", [k for k, _ in el_calls[0]])
+
+                # Reference gpt-transcribe ran in 3 silence-bounded windows with languages[], prompt, and free keywords[]
+                self.assertEqual(len(oa_calls), 3)
+                for f_list in oa_calls:
+                    self.assertEqual([v for k, v in f_list if k == "languages[]"], ["ru", "en"])
+                    self.assertNotIn("language", [k for k, _ in f_list])
+                    kws = [v for k, v in f_list if k == "keywords[]"]
+                    self.assertIn("GPK", kws)
+                    self.assertIn("Huskar", kws)
+                    self.assertIn("хускар", kws)
+                    prompts = [v for k, v in f_list if k == "prompt"]
+                    self.assertTrue(prompts and "GPK" in prompts[0])
+
+                # Reference SRT contains 3 chronological window cues anchored to exact original VAD boundaries
+                ref_cues = parse_srt(r_srt)
+                self.assertEqual(len(ref_cues), 3)
+                self.assertAlmostEqual(ref_cues[0].start, 0.0, places=2)
+                self.assertAlmostEqual(ref_cues[0].end, 45.0, places=2)
+                self.assertAlmostEqual(ref_cues[1].start, 50.0, places=2)
+                self.assertAlmostEqual(ref_cues[1].end, 95.0, places=2)
+                self.assertAlmostEqual(ref_cues[2].start, 100.0, places=2)
+                self.assertAlmostEqual(ref_cues[2].end, 140.0, places=2)
+
+                # Second run must hit SQLite cache for BOTH primary Scribe v3 AND all 3 gpt-transcribe windows!
+                el_calls.clear()
+                oa_calls.clear()
+                p2, r2 = transcribe_media_pair(
+                    media,
+                    defaults_path=cfg_path,
+                    profile_name="twitch_dota2",
+                    vad_override="silencedetect",
+                    vars_list=["streamer=GPK", "hero=Huskar / 神灵武士"],
+                    output_path=d / "out2.srt",
+                )
+                self.assertEqual(len(el_calls), 0)
+                self.assertEqual(len(oa_calls), 0)
+                self.assertIsNotNone(p2)
+                self.assertIsNotNone(r2)
+                assert r2 is not None
+                self.assertEqual(len(parse_srt(r2)), 3)
+
+    def test_windowed_reference_detection_alignment_and_translate_srt_integration(self) -> None:
+        primary = [
+            SrtCue(1, 5.0, 7.0, "Что такое надо за бегать."),
+            SrtCue(2, 12.0, 14.0, "Ну, лотосы не жмутся."),
+            SrtCue(3, 55.0, 58.0, "Я его запустил вообще."),
+            SrtCue(4, 105.0, 108.0, "Тимфайт на миду."),
+        ]
+        # Short cue-level ref -> NOT windowed
+        cue_level_ref = [
+            SrtCue(1, 5.0, 7.0, "Что такое на Даззле бегать."),
+            SrtCue(2, 12.0, 14.0, "Ну, лотос не жмётся."),
+        ]
+        self.assertFalse(is_windowed_reference_srt(primary, cue_level_ref))
+
+        # Long multi-sentence window ref (gpt-transcribe) -> detected as windowed
+        long_w1 = "Что такое на Даззле бегать, я не понимаю. " + ("Ну, лотос не жмётся, всё сломалось. " * 6)
+        long_w2 = "Я его замутил вообще, пусть сам играет. " + ("Тимфайт на миду, жмите кнопки быстрее. " * 6)
+        win_ref = [
+            SrtCue(1, 0.0, 50.0, long_w1),
+            SrtCue(2, 52.0, 120.0, long_w2),
+        ]
+        self.assertTrue(is_windowed_reference_srt(primary, win_ref))
+
+        # Batch alignment selects only overlapping window and sets partial flag on straddling window
+        b1_wins = align_reference_windows(primary[:2], win_ref)
+        self.assertEqual(len(b1_wins), 1)
+        self.assertEqual(b1_wins[0]["cue_range"], [1, 2])
+        self.assertTrue(b1_wins[0].get("partial"))  # window extends 36s past cue 2
+
+        b2_wins = align_reference_windows(primary[2:], win_ref)
+        self.assertEqual(len(b2_wins), 1)
+        self.assertEqual(b2_wins[0]["cue_range"], [3, 4])
+
+        # End-to-end translate_srt routes windowed ref to alt_asr_windows (NOT per-cue alt_asr) & preserves timestamps
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p_path = d / "primary.srt"
+            r_path = d / "primary_ref.srt"
+            write_srt([(c.start, c.end, [c.text]) for c in primary], p_path)
+            write_srt([(c.start, c.end, [c.text]) for c in win_ref], r_path)
+
+            cfg_path = d / "defaults.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "providers": {"openai": {"api_key": "sk-test", "api_mode": "responses"}},
+                    "cache": {"enabled": False},
+                    "translate": {
+                        "resegment": False,
+                        "merge_cues": False,
+                        "polish_timing": False,
+                        "models": [{"provider": "openai", "model": "gpt-6.2-sol", "reasoning_effort": "low"}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            seen_payloads: list[dict] = []
+
+            def fake_post(_url, payload, **_kw):
+                seen_payloads.append(payload)
+                usr = json.loads(payload["input"][1]["content"])
+                if "missing_subtitles" in usr:
+                    return {
+                        "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+                            "keep": [[4, "中路打团了。", "Тимфайт на миду."]],
+                            "drop": [],
+                        }, ensure_ascii=False)}]}],
+                        "usage": {"input_tokens": 100, "output_tokens": 30},
+                    }
+                # Intentionally omit cue 4 to verify repair pass also receives scoped alt_asr_windows!
+                return {
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+                        "keep": [
+                            [1, "戴泽这样跑什么呢。", "Что такое на Даззле бегать."],
+                            [2, "莲花按不出来。", "Ну, лотос не жмётся."],
+                            [3, "我直接把他屏蔽了。", "Я его замутил вообще."],
+                        ],
+                        "drop": [],
+                    }, ensure_ascii=False)}]}],
+                    "usage": {"input_tokens": 200, "output_tokens": 60},
+                }
+
+            with mock.patch("src.translate.post_json", side_effect=fake_post):
+                out_path = translate_srt(
+                    p_path,
+                    defaults_path=cfg_path,
+                    ref_srt_path=r_path,
+                    output_path=d / "out_bilingual.srt",
+                )
+
+            self.assertEqual(len(seen_payloads), 2)
+            sys_msg = seen_payloads[0]["input"][0]["content"]
+            self.assertIn("Dual-ASR Window Reference Disambiguation", sys_msg)
+            self.assertNotIn("Dual-ASR Reference Disambiguation\n", sys_msg)
+
+            usr_main = json.loads(seen_payloads[0]["input"][1]["content"])
+            self.assertNotIn("alt_asr", usr_main)
+            self.assertEqual(len(usr_main["alt_asr_windows"]), 2)
+            self.assertEqual(usr_main["alt_asr_windows"][0]["cue_range"], [1, 2])
+            self.assertEqual(usr_main["alt_asr_windows"][1]["cue_range"], [3, 4])
+
+            # Repair payload receives ONLY Window 2 (covering missing cue 4)
+            usr_rep = json.loads(seen_payloads[1]["input"][1]["content"])
+            self.assertEqual(len(usr_rep["alt_asr_windows"]), 1)
+            self.assertEqual(usr_rep["alt_asr_windows"][0]["cue_range"], [4, 4])
+
+            # Output timestamps MUST match primary cues 100% identically (zero timeline mutation!)
+            out_cues = parse_srt(out_path)
+            self.assertEqual(len(out_cues), 4)
+            for orig, out_c in zip(primary, out_cues):
+                self.assertAlmostEqual(orig.start, out_c.start, places=3)
+                self.assertAlmostEqual(orig.end, out_c.end, places=3)
+            self.assertIn("на Даззле", out_cues[0].text)
+            self.assertIn("замутил", out_cues[2].text)
+
+        # CLI & defaults.yaml sanity
+        parser = autosub_main.build_parser()
+        a_tr = parser.parse_args([
+            "transcript", "vod.mp4",
+            "--ref-model", "openai/gpt-transcribe",
+            "--ref-max-chunk-seconds", "360",
+            "--var", "streamer=GPK",
+            "--glossary", "extra.yaml",
+        ])
+        self.assertEqual(a_tr.ref_model, "openai/gpt-transcribe")
+        self.assertEqual(a_tr.ref_max_chunk_seconds, 360.0)
+        self.assertEqual(a_tr.var, ["streamer=GPK"])
+        self.assertEqual(a_tr.glossary, ["extra.yaml"])
+
+        defaults = load_engine_config(PROJECT_ROOT / "config" / "defaults.yaml")
+        self.assertEqual(defaults["transcript"]["ref_max_chunk_seconds"], 300)
+        self.assertTrue(defaults["transcript"]["ref_glossary_keywords"])
+        self.assertEqual(defaults["transcript"]["ref_max_keywords"], 300)
 
 
 if __name__ == "__main__":

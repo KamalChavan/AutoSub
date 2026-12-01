@@ -557,6 +557,74 @@ def align_reference_srt(
     return aligned
 
 
+def is_windowed_reference_srt(
+    primary_cues: list[SrtCue],
+    ref_cues: list[SrtCue],
+) -> bool:
+    """Detect whether `ref_cues` contains coarse multi-sentence reference windows (e.g. `gpt-transcribe`)
+    rather than cue-level timestamped ASR output (e.g. `gemini-3.5-transcribe` / `whisper-1`).
+    """
+    if not primary_cues or not ref_cues:
+        return False
+
+    if any((rc.end - rc.start) >= 25.0 and len(rc.text.strip()) >= 180 for rc in ref_cues):
+        return True
+
+    for rc in ref_cues:
+        if (rc.end - rc.start) < 15.0:
+            continue
+        covered = sum(
+            1 for pc in primary_cues
+            if (min(pc.end, rc.end) - max(pc.start, rc.start)) > 0.08
+        )
+        if covered >= 5:
+            return True
+    return False
+
+
+def align_reference_windows(
+    batch_cues: list[SrtCue],
+    ref_windows: list[SrtCue],
+    *,
+    pad: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Select overlapping untimestamped reference windows for a single translation batch.
+
+    Returns compact dicts `{"cue_range": [first_id, last_id], "text": ..., ("partial": True)}`
+    so the translation model can cross-check sequential cues against continuous reference prose
+    without repeating window text per cue or mutating primary timestamps.
+    """
+    if not batch_cues or not ref_windows:
+        return []
+
+    batch_start = batch_cues[0].start
+    batch_end = batch_cues[-1].end
+    windows: list[dict[str, Any]] = []
+
+    for rc in ref_windows:
+        txt = re.sub(r"\s+", " ", rc.text or "").strip()
+        if not txt:
+            continue
+        if rc.end < (batch_start - pad) or rc.start > (batch_end + pad):
+            continue
+        covered_ids: list[int] = []
+        for pc in batch_cues:
+            overlap = min(pc.end, rc.end) - max(pc.start, rc.start)
+            pc_mid = 0.5 * (pc.start + pc.end)
+            if overlap > 0.08 or (rc.start - pad <= pc_mid <= rc.end + pad):
+                covered_ids.append(pc.id)
+        if not covered_ids:
+            continue
+        entry: dict[str, Any] = {
+            "cue_range": [covered_ids[0], covered_ids[-1]],
+            "text": txt,
+        }
+        if rc.start < (batch_start - 5.0) or rc.end > (batch_end + 5.0):
+            entry["partial"] = True
+        windows.append(entry)
+    return windows
+
+
 WORDS_JSON_SCHEMA_VERSION = 1
 
 
