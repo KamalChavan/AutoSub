@@ -127,6 +127,19 @@ autosub translate demo.srt --target-lang "Simplified Chinese" --mono
 autosub transcript demo.mp4 --model gemini/gemini-3.5-transcribe
 ```
 
+#### 翻译后台模式
+
+```bash
+autosub translate demo.srt --background
+autosub run demo.mp4 --background
+```
+
+默认配置已开启后台模式，`--background` 可在使用自定义配置时显式开启，也适用于 `autosub resegment`。AutoSub 先提交模型后台任务，再通过短请求按任务 ID 多次轮询；词级重断句、全片上下文、分批翻译和补译都使用同一设置。字幕仍在每批完成后写入本地文件。
+
+- **OpenAI Responses** 和实现其后台协议的兼容网关使用 `background: true`。**Gemini** 使用 Interactions API。只支持同步调用的 Chat Completions 网关或拒绝后台模式的模型会提示并继续走同步接口。
+- 默认启用的 SQLite 缓存会保存待完成的任务 ID。查询遇到临时网络错误时继续查同一个任务；退出后可用同样的参数重跑以续查。`--no-cache` 会关闭跨次运行续查。
+- 后台模式需要厂商暂存任务供后续读取。设置 `translate.background: false` 或使用 `--no-background` 可关闭。`translate.background_poll_interval_seconds` 默认每 5 秒查询一次，单次查询最多等待 30 秒；查询超时后继续查询同一个任务。`translate.background_timeout_seconds` 是多次轮询的总等待上限（默认 3600 秒），达到上限时保留任务 ID，不会自动重新提交。
+
 ### 3. 高阶多厂商混搭：Scribe v3（默认）+ OpenAI `gpt-6.2-sol` + 双 ASR 交叉仲裁
 
 ```bash

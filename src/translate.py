@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from src.cache import ResultCache, build_result_cache, make_cache_key, sha256_text
-from src.config import DEFAULT_CONFIG_PATH, get_providers_config, load_engine_config
+from src.config import DEFAULT_CONFIG_PATH, get_providers_config, get_translate_background_config, load_engine_config
 from src.http_client import ProviderApiError, post_json
 from src.llm_logger import LlmRequestLogger, build_llm_logger
 from src.profile import (
@@ -40,6 +40,7 @@ from src.providers import (
     create_translate_provider,
     parse_model_spec,
 )
+from src.providers.background import BackgroundPendingError, BackgroundRequests
 from src.resegment import resegment_words_with_llm
 from src.srt import (
     SrtCue,
@@ -633,6 +634,9 @@ class SubtitleTranslator:
         progress_fn: Callable[[str], None] | None = None,
         cache: ResultCache | None = None,
         llm_logger: LlmRequestLogger | None = None,
+        background: bool = False,
+        background_timeout_seconds: int = 3600,
+        background_poll_interval_seconds: int = 5,
     ) -> None:
         self.api_key = api_key
         self.retry_503 = max(1, int(retry_503))
@@ -644,6 +648,17 @@ class SubtitleTranslator:
         self.progress_fn = progress_fn
         self.cache = cache
         self.llm_logger = llm_logger
+        self.background = (
+            BackgroundRequests(
+                wait_seconds=background_timeout_seconds,
+                poll_interval_seconds=background_poll_interval_seconds,
+                cache=cache,
+                sleep_fn=sleep_fn,
+                progress_fn=progress_fn,
+            )
+            if background
+            else None
+        )
 
         self.providers_map: dict[str, ProviderSettings] = dict(providers_map or {})
         if not self.providers_map:
@@ -676,7 +691,9 @@ class SubtitleTranslator:
             settings = self.providers_map.get(provider_name)
             if settings is None:
                 raise RuntimeError(f"未配置翻译厂商 `{provider_name}` 的连接参数")
-            self._adapters[provider_name] = create_translate_provider(settings, post_fn=self.post_fn)
+            self._adapters[provider_name] = create_translate_provider(
+                settings, post_fn=self.post_fn, background=self.background
+            )
         return self._adapters[provider_name]
 
     def _call_json_with_fallback(
@@ -739,6 +756,8 @@ class SubtitleTranslator:
                             },
                         )
                     return res, spec, elapsed
+                except BackgroundPendingError:
+                    raise
                 except ProviderApiError as exc:
                     last_err = exc
                     if self.llm_logger is not None:
@@ -902,6 +921,8 @@ class SubtitleTranslator:
                 f"Token: {res.input_tokens} in / {res.output_tokens} out"
             )
             return section
+        except BackgroundPendingError:
+            raise
         except Exception as exc:
             self._emit(f"  [Pass 0 上下文分析] 跳过（提取失败，不影响后续翻译）: {exc}")
             return ""
@@ -1089,6 +1110,8 @@ class SubtitleTranslator:
                     f"补译 {repaired_kept} 条 / 过滤 {repaired_dropped} 条 / 仍缺 {len(still_missing)} 条 | "
                     f"Token: {rep_res.input_tokens} in{rep_cache_part} / {rep_res.output_tokens} out"
                 )
+            except BackgroundPendingError:
+                raise
             except Exception as rep_exc:
                 self._emit(f"  {prefix}补译失败，保留安全原文兜底: {rep_exc}")
 
@@ -1357,6 +1380,7 @@ def translate_srt(
     resegment_max_chars_override: float | None = None,
     use_cache_override: bool | None = None,
     log_llm_override: bool | None = None,
+    background_override: bool | None = None,
     ref_srt_path: Path | None = None,
     output_path: Path | None = None,
 ) -> Path:
@@ -1499,6 +1523,7 @@ def translate_srt(
         progress_fn=lambda msg: print(msg, flush=True),
         cache=cache,
         llm_logger=llm_logger,
+        **get_translate_background_config(tl_cfg, override=background_override),
     )
 
     merged_vars = {**profile.default_vars, **vars_override}
@@ -1517,6 +1542,7 @@ def translate_srt(
         f"排轴优化={'开' if polish_timing else '关'}",
         f"平衡折行={wrap_desc}",
         f"本地缓存={'开' if cache is not None else '关'}",
+        f"后台请求={'开' if translator.background is not None else '关'}",
     ]
 
     print("=== [AutoSub 字幕翻译] ===", flush=True)
@@ -1629,6 +1655,7 @@ def run_translate_cli(
     resegment_max_chars_override: float | None = None,
     use_cache_override: bool | None = None,
     log_llm_override: bool | None = None,
+    background_override: bool | None = None,
     ref_srt_path: Path | None = None,
     output_path: Path | None = None,
 ) -> int:
@@ -1655,6 +1682,7 @@ def run_translate_cli(
             resegment_max_chars_override=resegment_max_chars_override,
             use_cache_override=use_cache_override,
             log_llm_override=log_llm_override,
+            background_override=background_override,
             ref_srt_path=ref_srt_path,
             output_path=output_path,
         )

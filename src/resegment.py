@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from src.cache import ResultCache, build_result_cache, make_cache_key, sha256_text
-from src.config import DEFAULT_CONFIG_PATH, load_engine_config
+from src.config import DEFAULT_CONFIG_PATH, get_translate_background_config, load_engine_config
 from src.llm_logger import build_llm_logger
 from src.profile import load_profile
 from src.providers import ModelSpec
+from src.providers.background import BackgroundPendingError
 from src.srt import (
     SrtCue,
     _effective_display_chars,
@@ -539,6 +540,8 @@ def resegment_words_with_llm(
                 action_desc=f"语义重断句 {len(batch)} 段（{sum(len(b.words) for b in batch)} 词）",
                 phase="resegment",
             )
+        except BackgroundPendingError:
+            raise
         except Exception as exc:
             emit(f"  [{label}] LLM 重断句失败，本批降级为确定性规则断句: {exc}")
             for blk in batch:
@@ -635,6 +638,8 @@ def resegment_words_with_llm(
                     f"  [{label}] 自修复完成 ({rep_spec.provider}/{rep_spec.model}) | 耗时 {rep_elapsed:.1f}s | "
                     f"剩余异常 {unresolved_after_repair} 段"
                 )
+            except BackgroundPendingError:
+                raise
             except Exception as rep_exc:
                 emit(f"  [{label}] 自修复失败，对异常段使用规则兜底: {rep_exc}")
 
@@ -720,6 +725,7 @@ def resegment_file(
     max_cue_duration_override: float | None = None,
     use_cache_override: bool | None = None,
     log_llm_override: bool | None = None,
+    background_override: bool | None = None,
     output_path: Path | None = None,
 ) -> Path:
     """Standalone CLI helper: semantically re-segment `.words.json` (or `.srt` with sidecar) into `.srt`."""
@@ -787,6 +793,7 @@ def resegment_file(
         progress_fn=lambda msg: print(msg, flush=True),
         cache=cache,
         llm_logger=llm_logger,
+        **get_translate_background_config(tl_cfg, override=background_override),
     )
 
     print("=== [AutoSub 词级语义重断句] ===", flush=True)
@@ -826,6 +833,7 @@ def run_resegment_cli(
     max_cue_duration_override: float | None = None,
     use_cache_override: bool | None = None,
     log_llm_override: bool | None = None,
+    background_override: bool | None = None,
     output_path: Path | None = None,
 ) -> int:
     try:
@@ -840,6 +848,7 @@ def run_resegment_cli(
             max_cue_duration_override=max_cue_duration_override,
             use_cache_override=use_cache_override,
             log_llm_override=log_llm_override,
+            background_override=background_override,
             output_path=output_path,
         )
         return 0

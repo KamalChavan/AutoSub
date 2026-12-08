@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from src.http_client import ProviderApiError, post_json, post_multipart
+from src.providers.background import BackgroundRequests, is_background_unsupported
 from src.providers.base import (
     ModelSpec,
     ProviderSettings,
@@ -140,9 +141,12 @@ class OpenAITranslateProvider(TranslateProvider):
         settings: ProviderSettings,
         *,
         post_fn: Callable[..., dict[str, Any]] | None = None,
+        background: BackgroundRequests | None = None,
     ) -> None:
         super().__init__(settings)
         self.post_fn = post_fn or post_json
+        self.background = background
+        self._sync_models: set[str] = set()
 
     def _auth_headers(self) -> dict[str, str]:
         headers = dict(self.settings.extra_headers)
@@ -186,14 +190,23 @@ class OpenAITranslateProvider(TranslateProvider):
             else:
                 payload["service_tier"] = tier
 
-        resp = self.post_fn(
-            url,
-            payload,
-            headers=self._auth_headers(),
-            proxy=self.settings.proxy,
-            timeout=self.settings.timeout_seconds,
-            provider_name=self.settings.name,
-        )
+        options = {
+            "headers": self._auth_headers(),
+            "proxy": self.settings.proxy,
+            "timeout": self.settings.timeout_seconds,
+            "provider_name": self.settings.name,
+        }
+        resp = None
+        if self.background is not None and spec.model not in self._sync_models:
+            try:
+                resp = self.background.run(url, payload, post_fn=self.post_fn, **options)
+            except ProviderApiError as exc:
+                if not is_background_unsupported(exc):
+                    raise
+                self._sync_models.add(spec.model)
+                self.background.emit(f"  [{spec.display_label}] 接口不支持原生后台模式，改用同步 Responses。")
+        if resp is None:
+            resp = self.post_fn(url, payload, **options)
         raw_text = extract_responses_text(resp, provider_name=self.settings.name)
         if not raw_text:
             raise ProviderApiError("empty_output", "未返回有效文本内容", http_status=503, provider=self.settings.name)
@@ -269,6 +282,9 @@ class OpenAITranslateProvider(TranslateProvider):
     ) -> TranslateBatchResult:
         mode = (self.settings.api_mode or "responses").strip().lower()
         if mode == "chat_completions":
+            if self.background is not None and spec.model not in self._sync_models:
+                self._sync_models.add(spec.model)
+                self.background.emit(f"  [{spec.display_label}] Chat Completions 无原生后台模式，继续同步调用。")
             return self._generate_via_chat_completions(spec, system_prompt=system_prompt, user_prompt=user_prompt)
         return self._generate_via_responses(spec, system_prompt=system_prompt, user_prompt=user_prompt)
 

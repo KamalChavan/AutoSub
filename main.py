@@ -124,7 +124,17 @@ def _add_transcript_common_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_background_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--background",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="启用模型原生后台模式；不支持的接口继续同步调用",
+    )
+
+
 def _add_translate_args(p: argparse.ArgumentParser) -> None:
+    _add_background_arg(p)
     p.add_argument(
         "--reasoning-effort",
         choices=["low", "medium", "high", "xhigh", "max"],
@@ -388,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     reseg_parser.add_argument("-p", "--profile", default=None, help="可选：Profile 名称或外部 YAML 路径")
     reseg_parser.add_argument("--provider", default=None, help="覆盖 LLM 厂商（如 openai / gemini / openai_compatible）")
     reseg_parser.add_argument("--model", default=None, help="覆盖 LLM 模型或降级链（如 openai/gpt-6.2-sol）")
+    _add_background_arg(reseg_parser)
     reseg_parser.add_argument(
         "--reasoning-effort",
         choices=["low", "medium", "high", "xhigh", "max"],
@@ -448,7 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cache_parser.add_argument(
         "--namespace",
-        choices=["all", "asr", "resegment", "translate", "pass0"],
+        choices=["all", "asr", "resegment", "translate", "pass0", "background"],
         default="all",
         help="clear 时指定清理范围（默认 all）",
     )
@@ -614,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
             max_cue_duration_override=args.max_cue_duration,
             use_cache_override=args.use_cache,
             log_llm_override=args.log_llm,
+            background_override=args.background,
             output_path=Path(args.output).resolve() if args.output else None,
         )
 
@@ -668,6 +680,7 @@ def main(argv: list[str] | None = None) -> int:
             resegment_max_chars_override=args.max_cue_chars,
             use_cache_override=args.use_cache,
             log_llm_override=args.log_llm,
+            background_override=args.background,
             ref_srt_path=Path(args.ref_srt).resolve() if args.ref_srt else None,
             output_path=Path(args.output).resolve() if args.output else None,
         )
@@ -725,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
                 resegment_max_chars_override=args.max_cue_chars,
                 use_cache_override=args.use_cache,
                 log_llm_override=args.log_llm,
+                background_override=args.background,
                 ref_srt_path=ref_srt,
                 output_path=Path(args.output).resolve() if args.output else None,
             )

@@ -109,7 +109,10 @@ class ResultCache:
                     return None
                 created_at, payload_json = float(row[0]), str(row[1])
                 if self.ttl_seconds > 0 and (now - created_at) > self.ttl_seconds:
-                    conn.execute("DELETE FROM entries WHERE cache_key = ?", (cache_key,))
+                    conn.execute(
+                        "DELETE FROM entries WHERE cache_key = ? AND created_at = ?",
+                        (cache_key, created_at),
+                    )
                     conn.commit()
                     return None
                 data = json.loads(payload_json)
@@ -157,6 +160,48 @@ class ResultCache:
                 conn.commit()
             except (sqlite3.Error, OSError):
                 self._broken = True
+            finally:
+                if conn is not None:
+                    conn.close()
+
+    def compare_and_set(
+        self,
+        namespace: str,
+        cache_key: str,
+        expected: dict[str, Any] | None,
+        value: dict[str, Any] | None,
+    ) -> bool | None:
+        """Atomically replace a record if it still matches; None means storage is unavailable."""
+        if not self.enabled or self._broken:
+            return None
+        now = time.time()
+        with self._lock:
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = self._connect()
+                self._ensure_schema(conn)
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT created_at, payload_json FROM entries WHERE cache_key = ? AND namespace = ?",
+                        (cache_key, namespace),
+                    ).fetchone()
+                    current = None
+                    if row and (not self.ttl_seconds or now - row[0] <= self.ttl_seconds):
+                        current = json.loads(row[1])
+                    if current != expected:
+                        return False
+                    if value is None:
+                        conn.execute("DELETE FROM entries WHERE cache_key = ?", (cache_key,))
+                    else:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO entries "
+                            "(cache_key, namespace, created_at, last_accessed_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+                            (cache_key, namespace, now, now, json.dumps(value, ensure_ascii=False)),
+                        )
+                    return True
+            except (sqlite3.Error, OSError, json.JSONDecodeError):
+                return None
             finally:
                 if conn is not None:
                     conn.close()
