@@ -159,6 +159,20 @@ def get_cache_config(defaults: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def get_translate_background_config(
+    translate: dict[str, Any], *, override: bool | None = None
+) -> dict[str, Any]:
+    enabled = bool(translate.get("background", False)) if override is None else override
+    timing = {"background_timeout_seconds": 3600, "background_poll_interval_seconds": 5}
+    if enabled:
+        for key, default in timing.items():
+            seconds = translate.get(key, default)
+            if type(seconds) is not int or seconds < 1:
+                raise ValueError(f"translate.{key} 必须是正整数")
+            timing[key] = seconds
+    return {"background": enabled, **timing}
+
+
 def get_logging_config(defaults: dict[str, Any]) -> dict[str, Any]:
     """Return normalized LLM JSONL request logging settings (`llm_requests`, `path`, `max_size_mb`)."""
     raw = defaults.get("logging") or {}

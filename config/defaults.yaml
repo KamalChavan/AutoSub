@@ -96,6 +96,9 @@ transcript:
   ref_prompt: ""                 # 可选：参考轨上下文提示（留空自动从 Profile 描述与 --var 组装）
 
 translate:
+  background: true  # 使用模型原生后台模式；可通过 --no-background 临时关闭
+  background_poll_interval_seconds: 5  # 查询同一个后台任务的间隔（秒）
+  background_timeout_seconds: 3600  # 多次轮询的本地总等待上限（秒）
   # 默认使用的 Profile（profiles/<name>.yaml 或任意外部 YAML 路径）
   default_profile: "default"
   # 均匀分批每批字幕条数上限（例如 532 条自动分为 [266, 266] 两批）

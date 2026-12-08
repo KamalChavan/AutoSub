@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.http_client import ProviderApiError, delete_url, post_json, upload_resumable_file
+from src.providers.background import BackgroundRequests, is_background_unsupported
 from src.providers.base import (
     ModelSpec,
     ProviderSettings,
@@ -160,16 +161,63 @@ class GeminiTranscribeProvider(TranscribeProvider):
 
 
 class GeminiTranslateProvider(TranslateProvider):
-    """Gemini `:generateContent` structured-JSON subtitle translator."""
+    """Gemini structured-JSON translator using Interactions for native background jobs."""
 
     def __init__(
         self,
         settings: ProviderSettings,
         *,
         post_fn: Callable[..., dict[str, Any]] | None = None,
+        background: BackgroundRequests | None = None,
     ) -> None:
         super().__init__(settings)
         self.post_fn = post_fn or post_json
+        self.background = background
+        self._sync_models: set[str] = set()
+
+    def _background_response(
+        self,
+        api_base: str,
+        model: str,
+        spec: ModelSpec,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> dict[str, Any] | None:
+        if self.background is None or model in self._sync_models:
+            return None
+        generation_config: dict[str, Any] = {"temperature": 0.2 if spec.temperature is None else spec.temperature}
+        if "lite" not in model.lower():
+            generation_config["thinking_level"] = (spec.thinking_level or "low").lower()
+        payload: dict[str, Any] = {
+            "model": model,
+            "system_instruction": system_prompt,
+            "input": user_prompt,
+            "generation_config": generation_config,
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": {"type": "object", "additionalProperties": True},
+            },
+        }
+        if spec.service_tier and spec.service_tier != "standard":
+            payload["service_tier"] = spec.service_tier
+        try:
+            return self.background.run(
+                f"{api_base}/interactions",
+                payload,
+                post_fn=self.post_fn,
+                headers={"x-goog-api-key": self.settings.api_key, "Api-Revision": "2026-05-20"},
+                proxy=self.settings.proxy,
+                timeout=self.settings.timeout_seconds,
+                provider_name=self.settings.name,
+            )
+        except ProviderApiError as exc:
+            if not (is_background_unsupported(exc) or exc.http_status in (404, 405, 501)):
+                raise
+            self._sync_models.add(model)
+            self.background.emit(f"  [{spec.display_label}] Interactions 不支持该请求，改用同步 generateContent。")
+            return None
 
     def generate_json(
         self,
@@ -179,6 +227,27 @@ class GeminiTranslateProvider(TranslateProvider):
         user_prompt: str,
     ) -> TranslateBatchResult:
         model = spec.model.removeprefix("google/").removeprefix("models/")
+        api_base = (self.settings.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        interaction = self._background_response(
+            api_base, model, spec, system_prompt=system_prompt, user_prompt=user_prompt
+        )
+        if interaction is not None:
+            parts = [
+                content
+                for step in interaction.get("steps") or []
+                if step.get("type") == "model_output"
+                for content in step.get("content") or []
+                if content.get("type") == "text"
+            ]
+            raw_text = "".join(part.get("text", "") for part in parts)
+            usage = interaction.get("usage") or {}
+            return TranslateBatchResult(
+                parsed=parse_json_response_text(raw_text, provider_name="Gemini"),
+                input_tokens=int(usage.get("total_input_tokens") or 0),
+                output_tokens=int(usage.get("total_output_tokens") or 0),
+                cached_tokens=int(usage.get("total_cached_tokens") or 0),
+                service_tier=str(interaction.get("service_tier") or spec.service_tier or "standard"),
+            )
         gen_cfg: dict[str, Any] = {
             "temperature": 0.2 if spec.temperature is None else spec.temperature,
             "responseMimeType": "application/json",
@@ -195,7 +264,6 @@ class GeminiTranslateProvider(TranslateProvider):
         if spec.service_tier and spec.service_tier != "standard":
             payload["service_tier"] = spec.service_tier
 
-        api_base = (self.settings.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         url = f"{api_base}/models/{model}:generateContent"
         resp = self.post_fn(
             url,

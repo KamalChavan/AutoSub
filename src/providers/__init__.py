@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from src.config import get_providers_config, resolve_provider_api_key
+from src.providers.background import BackgroundRequests
 from src.providers.base import (
     ModelSpec,
     ProviderSettings,
@@ -171,15 +172,16 @@ def create_translate_provider(
     settings: ProviderSettings,
     *,
     post_fn: Callable[..., dict[str, Any]] | None = None,
+    background: BackgroundRequests | None = None,
 ) -> TranslateProvider:
     """Instantiate a `TranslateProvider` for the given resolved settings."""
     proto = settings.protocol
     if proto == "gemini":
-        return GeminiTranslateProvider(settings, post_fn=post_fn)
+        return GeminiTranslateProvider(settings, post_fn=post_fn, background=background)
     if proto == "openai":
-        return OpenAITranslateProvider(settings, post_fn=post_fn)
+        return OpenAITranslateProvider(settings, post_fn=post_fn, background=background)
     if proto == "openai_compatible":
-        return OpenAICompatTranslateProvider(settings, post_fn=post_fn)
+        return OpenAICompatTranslateProvider(settings, post_fn=post_fn, background=background)
     raise ValueError(
         f"厂商 `{settings.name}` (protocol={proto}) 仅支持语音转录，不支持字幕翻译（翻译支持协议: {', '.join(TRANSLATE_PROTOCOLS)}）"
     )
