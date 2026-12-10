@@ -14,7 +14,7 @@
    - **OpenAI / OpenAI 兼容 STT 端点**：主轨支持返回 `verbose_json` 词/段时间戳的 Whisper 兼容接口（自动拒绝无时间戳模型作主轨以避免时间轴漂移）；**双 ASR 参考纠错轨原生支持 `openai/gpt-transcribe`**（自动注入 `languages[]`、Profile 描述/`--var` 上下文 `prompt` 与免费术语表 `keywords[]`，按静音边界打包 5 分钟窗口并行识别并缓存，**零时间轴修改**）。
    - 全程零重型第三方 SDK（仅依赖 `PyYAML` + 标准库 `urllib.request`），每段完成后实时增量落盘 `.srt`，并默认在同目录保存原时间轴词级时间戳 `.words.json`（可用 `--no-words-json` 关闭）。
 3. **Profile + 多术语表驱动字幕翻译（LLM）**
-   - 内置 `default`（通用场景）与 `twitch_dota2`（Twitch 俄/英 Dota 2 直播，附带 126 全英雄与装备/机制术语表 `glossaries/dota2_ru_en_zh.yaml`），也支持传入任意外部 `.yaml` Profile 和 `--glossary` 附加术语表。
+   - 内置 `default`（通用场景）与 `twitch_dota2`（Twitch 俄/英 Dota 2 直播，附带 128 名英雄与装备/机制术语表 `glossaries/dota2_ru_en_zh.yaml`），也支持传入任意外部 `.yaml` Profile 和 `--glossary` 附加术语表。
    - 支持 `--var key=value` 注入上下文、单/双语切换（`--bilingual` / `--mono`）、按最大静音间隙智能分批、防串句护栏与轻量 JSON 容错，每批完成即落盘。
 4. **多厂商跨模型自动降级链**
    - **Google Gemini（默认翻译）**：`gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.5-flash-lite`（全向后兼容旧版 `api.*` 配置）。

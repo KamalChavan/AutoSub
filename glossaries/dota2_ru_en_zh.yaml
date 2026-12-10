@@ -1,5 +1,5 @@
 # Dota 2 直播字幕翻译标准术语表（俄语 / 英语口语 -> 国服社区常用中文）
-# 与 config/heroes.yaml 保持严格同步（全 126 名英雄简称与 heroes.yaml 的 short 字段完全一致）
+# 与 AutoClip/config/heroes.yaml 保持同步（全 128 名英雄简称与 short 字段完全一致）
 # 格式：中文标准译名 -> 常见俄语/英语口语别名列表
 
 items:
@@ -162,7 +162,7 @@ roles_and_lanes:
   劣势路: ["хард лайн", "сложная", "off lane"]
   三角区: ["треугольник", "triangle"]
 
-# 全 126 名英雄俄语/英语口语映射（主键与 config/heroes.yaml 的 short 严格一一对应）
+# 全 128 名英雄俄语/英语口语映射（主键与 AutoClip/config/heroes.yaml 的 short 一一对应）
 hero_aliases_ru_en:
   敌法: ["антимаг", "ам", "anti-mage", "am"]
   斧王: ["акс", "axe"]
@@ -290,3 +290,5 @@ hero_aliases_ru_en:
   兽: ["праймал", "пб", "бист", "primal beast", "pb"]
   奶绿: ["муэрта", "муерта", "muerta"]
   凯: ["кез", "kez"]
+  贝格至友: ["бекс и богг", "бекс", "богг", "bex & bogg", "bex and bogg", "bex", "bogg"]
+  朗戈: ["ларго", "largo"]

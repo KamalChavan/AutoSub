@@ -234,9 +234,9 @@ class TestConfigAndProfiles(unittest.TestCase):
             self.assertIn("quantization=量化", rendered)
             self.assertIn("{}", rendered)
 
-    def test_dota_glossary_has_126_heroes_and_refined_creeps(self) -> None:
+    def test_dota_glossary_has_128_heroes_and_refined_creeps(self) -> None:
         g = load_glossary(PROJECT_ROOT / "glossaries" / "dota2_ru_en_zh.yaml")
-        self.assertEqual(len(g["hero_aliases_ru_en"]), 126)
+        self.assertEqual(len(g["hero_aliases_ru_en"]), 128)
         self.assertIn("线上小兵", g["mechanics_and_slang"])
         self.assertIn("中立野怪", g["mechanics_and_slang"])
         self.assertIn("远古野", g["mechanics_and_slang"])
