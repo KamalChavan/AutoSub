@@ -1197,6 +1197,8 @@ class SubtitleTranslator:
         bilingual: bool = True,
         bilingual_order: Sequence[str] = ("target", "source"),
         output_path: Path | None = None,
+        target_output_path: Path | None = None,
+        source_output_path: Path | None = None,
         allow_merge: bool = False,
         max_merge_gap: float = 1.8,
         max_merge_duration: float = 6.5,
@@ -1209,6 +1211,15 @@ class SubtitleTranslator:
         repair_missing: bool = True,
         max_line_chars: float = 0.0,
     ) -> list[tuple[float, float, list[str]]]:
+        seen_outputs: list[Path] = []
+        for out_p in (output_path, target_output_path, source_output_path):
+            if out_p is None:
+                continue
+            resolved_p = out_p.resolve()
+            if resolved_p in seen_outputs:
+                raise ValueError(f"输出路径不能重复: {out_p}")
+            seen_outputs.append(resolved_p)
+
         auto_ctx_section = ""
         if auto_context and cues:
             auto_ctx_section = self.extract_global_context(
@@ -1226,11 +1237,16 @@ class SubtitleTranslator:
         batches = split_cues_by_gaps(cues, max_per_batch=max_cues_per_batch)
         prev_context: list[list[str]] = []
         output_cues: list[tuple[float, float, list[str]]] = []
+        target_cues: list[tuple[float, float, list[str]]] = []
+        source_cues: list[tuple[float, float, list[str]]] = []
         written_count = 0
+        target_written_count = 0
+        source_written_count = 0
 
-        if output_path is not None:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text("", encoding="utf-8")
+        for out_p in (output_path, target_output_path, source_output_path):
+            if out_p is not None:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text("", encoding="utf-8")
 
         for b_idx, batch in enumerate(batches, 1):
             label = f"批次 {b_idx}/{len(batches)}"
@@ -1247,9 +1263,13 @@ class SubtitleTranslator:
                 repair_missing=repair_missing,
             )
             batch_out: list[tuple[float, float, list[str]]] = []
+            batch_target: list[tuple[float, float, list[str]]] = []
+            batch_source: list[tuple[float, float, list[str]]] = []
             for item in entries:
                 target = str(item["target"]).strip()
                 src = str(item["src"]).strip()
+                start_s = float(item["start"])
+                end_s = float(item["end"])
                 lines = format_cue_lines(
                     target,
                     src,
@@ -1257,9 +1277,23 @@ class SubtitleTranslator:
                     bilingual_order=bilingual_order,
                     max_line_chars=max_line_chars,
                 )
-                entry = (float(item["start"]), float(item["end"]), lines)
+                entry = (start_s, end_s, lines)
                 batch_out.append(entry)
                 output_cues.append(entry)
+                if target_output_path is not None:
+                    t_lines = format_cue_lines(
+                        target,
+                        src,
+                        bilingual=False,
+                        max_line_chars=max_line_chars,
+                    )
+                    t_entry = (start_s, end_s, t_lines)
+                    batch_target.append(t_entry)
+                    target_cues.append(t_entry)
+                if source_output_path is not None:
+                    s_entry = (start_s, end_s, [src or target])
+                    batch_source.append(s_entry)
+                    source_cues.append(s_entry)
                 prev_context.append([src, target])
 
             if output_path is not None and batch_out:
@@ -1270,6 +1304,20 @@ class SubtitleTranslator:
                     truncate=(written_count == 0),
                 )
                 self._emit(f"  [{label}] 已实时写入 {output_path.name}（累计 {written_count} 条）")
+            if target_output_path is not None and batch_target:
+                target_written_count = append_srt_cues(
+                    batch_target,
+                    target_output_path,
+                    start_index=target_written_count + 1,
+                    truncate=(target_written_count == 0),
+                )
+            if source_output_path is not None and batch_source:
+                source_written_count = append_srt_cues(
+                    batch_source,
+                    source_output_path,
+                    start_index=source_written_count + 1,
+                    truncate=(source_written_count == 0),
+                )
 
         if polish_timing and output_cues:
             before_short = sum(1 for s, e, _ in output_cues if (e - s) < 0.7)
@@ -1277,6 +1325,18 @@ class SubtitleTranslator:
             after_short = sum(1 for s, e, _ in output_cues if (e - s) < 0.7)
             if output_path is not None:
                 write_srt(output_cues, output_path)
+            if target_output_path is not None:
+                target_cues = [
+                    (s, e, lines)
+                    for (s, e, _), (_, _, lines) in zip(output_cues, target_cues)
+                ]
+                write_srt(target_cues, target_output_path)
+            if source_output_path is not None:
+                source_cues = [
+                    (s, e, lines)
+                    for (s, e, _), (_, _, lines) in zip(output_cues, source_cues)
+                ]
+                write_srt(source_cues, source_output_path)
             self._emit(
                 f"  [排轴优化] 已完成 CPS/最短驻留时间轴打磨（短于 0.7s 闪现字幕: {before_short} -> {after_short} 条）"
             )
@@ -1383,6 +1443,8 @@ def translate_srt(
     background_override: bool | None = None,
     ref_srt_path: Path | None = None,
     output_path: Path | None = None,
+    target_output_path: Path | None = None,
+    source_output_path: Path | None = None,
 ) -> Path:
     """Translate an original-language `.srt` (or `.words.json`) file using a profile and optional `--var` overrides."""
     if not input_path.is_file():
@@ -1548,6 +1610,13 @@ def translate_srt(
     print("=== [AutoSub 字幕翻译] ===", flush=True)
     print(f"配置档位: {profile.name} ({profile.source_path.name})", flush=True)
     print(f"输出路径: {out}（{'双语' if bilingual else '单语'}，每批完成即实时落盘）", flush=True)
+    if target_output_path is not None or source_output_path is not None:
+        extra_tracks = []
+        if target_output_path is not None:
+            extra_tracks.append(f"译文单轨={target_output_path}")
+        if source_output_path is not None:
+            extra_tracks.append(f"原语单轨={source_output_path}")
+        print(f"分轨导出: {' | '.join(extra_tracks)}", flush=True)
     print(f"任务变量: {var_summary} | 术语表: {len(glossary_paths)} 份", flush=True)
     print(f"增强特性: {' | '.join(feat_flags)}", flush=True)
     if llm_logger is not None:
@@ -1602,6 +1671,8 @@ def translate_srt(
         bilingual=bilingual,
         bilingual_order=profile.bilingual_order,
         output_path=out,
+        target_output_path=target_output_path,
+        source_output_path=source_output_path,
         allow_merge=allow_merge,
         max_merge_gap=max_merge_gap,
         max_merge_duration=max_merge_duration,
@@ -1658,6 +1729,8 @@ def run_translate_cli(
     background_override: bool | None = None,
     ref_srt_path: Path | None = None,
     output_path: Path | None = None,
+    target_output_path: Path | None = None,
+    source_output_path: Path | None = None,
 ) -> int:
     try:
         translate_srt(
@@ -1685,6 +1758,8 @@ def run_translate_cli(
             background_override=background_override,
             ref_srt_path=ref_srt_path,
             output_path=output_path,
+            target_output_path=target_output_path,
+            source_output_path=source_output_path,
         )
         return 0
     except Exception as exc:

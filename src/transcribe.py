@@ -602,7 +602,9 @@ def transcribe_media_pair(
         subprocess.run(
             [
                 ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-i", str(input_path), "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", str(pcm_path),
+                "-i", str(input_path), "-vn",
+                "-af", "aresample=async=1:min_hard_comp=0.001:first_pts=0",
+                "-ac", "1", "-ar", str(SR), "-f", "f32le", str(pcm_path),
             ],
             check=True,
         )

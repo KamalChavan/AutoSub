@@ -2572,5 +2572,138 @@ class TestGptTranscribeReferenceTrack(unittest.TestCase):
         self.assertEqual(defaults["transcript"]["ref_max_keywords"], 300)
 
 
+class TestSeparateTrackOutputs(unittest.TestCase):
+    def test_translate_srt_exports_synchronized_target_and_source_tracks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            src_in = d / "match.src.srt"
+            write_srt(
+                [
+                    (1.0, 1.4, ["О."]),
+                    (2.0, 2.5, ["Я бы Визажа"]),
+                    (2.6, 3.3, ["наверное пикну."]),
+                    (5.0, 5.4, ["Это очень длинная фраза для переноса на две строки в китайском переводе."]),
+                ],
+                src_in,
+            )
+            cfg_path = d / "defaults.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "providers": {"gemini": {"api_key": "gm-k"}},
+                    "cache": {"enabled": False},
+                    "translate": {
+                        "resegment": False,
+                        "merge_cues": True,
+                        "polish_timing": True,
+                        "max_line_chars": 16,
+                        "models": [{"provider": "gemini", "model": "gemini-4-hydrogen"}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            def fake_post(_url, _payload, **_kw):
+                return _mk_resp({
+                    "keep": [
+                        [[2, 3], "我大概会选死灵龙吧。", "Я бы Визажа, наверное, пикну."],
+                        [4, "这是一句故意写得很长用来测试中文折行不会串到俄文轨的字幕。"],
+                    ],
+                    "drop": [1],
+                })
+
+            bi_out = d / "match.zh-ru.srt"
+            zh_out = d / "match.zh.srt"
+            ru_out = d / "match.ru.srt"
+
+            with mock.patch("src.translate.post_json", side_effect=fake_post):
+                translate_srt(
+                    src_in,
+                    defaults_path=cfg_path,
+                    output_path=bi_out,
+                    target_output_path=zh_out,
+                    source_output_path=ru_out,
+                )
+
+            bi_cues = parse_srt(bi_out)
+            zh_cues = parse_srt(zh_out)
+            ru_cues = parse_srt(ru_out)
+
+            # Filler dropped + cues 2&3 merged -> 2 output cues across all three files
+            self.assertEqual((len(bi_cues), len(zh_cues), len(ru_cues)), (2, 2, 2))
+            # Polished timestamps MUST be 100% identical across all three tracks
+            for b, z, r in zip(bi_cues, zh_cues, ru_cues):
+                self.assertAlmostEqual(b.start, z.start, places=3)
+                self.assertAlmostEqual(b.end, z.end, places=3)
+                self.assertAlmostEqual(b.start, r.start, places=3)
+                self.assertAlmostEqual(b.end, r.end, places=3)
+
+            # Target track has only Chinese (including wrapped multi-line cue), zero Russian
+            zh_raw = zh_out.read_text(encoding="utf-8")
+            self.assertIn("我大概会选死灵龙吧。", zh_raw)
+            self.assertNotIn("Визажа", zh_raw)
+            self.assertIn("\n", zh_raw.split("-->")[2].strip())
+
+            # Source track has corrected & merged Russian, zero Chinese
+            ru_raw = ru_out.read_text(encoding="utf-8")
+            self.assertIn("Я бы Визажа, наверное, пикну.", ru_raw)
+            self.assertNotIn("死灵龙", ru_raw)
+            self.assertNotIn("折行", ru_raw)
+
+    def test_cli_accepts_separate_track_output_flags(self) -> None:
+        parser = autosub_main.build_parser()
+        a_tl = parser.parse_args([
+            "translate", "vod.srt",
+            "-o", "vod.zh-ru.srt",
+            "--target-output", "vod.zh.srt",
+            "--source-output", "vod.ru.srt",
+        ])
+        self.assertEqual(a_tl.target_output, "vod.zh.srt")
+        self.assertEqual(a_tl.source_output, "vod.ru.srt")
+
+        a_run = parser.parse_args([
+            "run", "vod.mp4",
+            "-o", "vod.zh-ru.srt",
+            "--target-output", "vod.zh.srt",
+            "--source-output", "vod.ru.srt",
+        ])
+        self.assertEqual(a_run.target_output, "vod.zh.srt")
+        self.assertEqual(a_run.source_output, "vod.ru.srt")
+
+    def test_transcribe_ffmpeg_command_preserves_pts_gaps_with_aresample(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "defaults.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "providers": {"elevenlabs": {"api_key": "el-k"}},
+                    "cache": {"enabled": False},
+                    "transcript": {"vad_mode": "none", "provider": "elevenlabs", "model": "scribe_v3"},
+                }),
+                encoding="utf-8",
+            )
+            media = d / "bili.m4a"
+            media.write_bytes(b"M4A")
+            captured_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"\x00" * 64000)
+
+            el_resp = {"language_code": "rus", "words": [{"text": "Привет", "start": 0.1, "end": 0.5, "type": "word"}]}
+            with (
+                mock.patch("src.transcribe.subprocess.run", side_effect=fake_subproc),
+                mock.patch("src.transcribe.render_chunk_mp3", side_effect=lambda pcm, cm, out_p, **kw: out_p.write_bytes(b"MP3")),
+                mock.patch("src.providers.elevenlabs.post_multipart", return_value=el_resp),
+            ):
+                transcribe_media_pair(media, defaults_path=cfg_path, output_path=d / "out.srt")
+
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertIn("-af", cmd)
+            af_val = cmd[cmd.index("-af") + 1]
+            self.assertIn("aresample=async=1", af_val)
+            self.assertIn("first_pts=0", af_val)
+
+
 if __name__ == "__main__":
     unittest.main()

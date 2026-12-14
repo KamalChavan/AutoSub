@@ -233,6 +233,18 @@ def _add_translate_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="开启完整 LLM 请求与响应轮转 JSONL 调试日志",
     )
+    p.add_argument(
+        "--target-output",
+        default=None,
+        metavar="PATH",
+        help="可选：额外导出仅含目标译文的单语 .srt（与主输出时间轴完全同步，适合分轨上传 B 站等平台）",
+    )
+    p.add_argument(
+        "--source-output",
+        default=None,
+        metavar="PATH",
+        help="可选：额外导出经重断句、去噪、纠偏与排轴后的原语单语 .srt（与主输出时间轴完全同步）",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -683,6 +695,8 @@ def main(argv: list[str] | None = None) -> int:
             background_override=args.background,
             ref_srt_path=Path(args.ref_srt).resolve() if args.ref_srt else None,
             output_path=Path(args.output).resolve() if args.output else None,
+            target_output_path=Path(args.target_output).resolve() if args.target_output else None,
+            source_output_path=Path(args.source_output).resolve() if args.source_output else None,
         )
 
     if args.command == "run":
@@ -741,6 +755,8 @@ def main(argv: list[str] | None = None) -> int:
                 background_override=args.background,
                 ref_srt_path=ref_srt,
                 output_path=Path(args.output).resolve() if args.output else None,
+                target_output_path=Path(args.target_output).resolve() if args.target_output else None,
+                source_output_path=Path(args.source_output).resolve() if args.source_output else None,
             )
             return 0
         except Exception as exc:

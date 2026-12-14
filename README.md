@@ -121,6 +121,12 @@ autosub transcript demo.mp4
 autosub translate demo.srt --target-lang "Simplified Chinese" --mono
 ```
 
+如需将双语字幕同步导出为独立的目标语与原语单轨 `.srt`（例如分别上传到 B 站中文与俄文轨道，由观众自行决定是否开启双语）：
+
+```bash
+autosub translate demo.srt -o demo.zh-ru.srt --target-output demo.zh.srt --source-output demo.ru.srt
+```
+
 如需改用 Gemini 转录，只需通过 `--model` / `--transcript-model` 覆盖：
 
 ```bash
