@@ -320,6 +320,7 @@ def get_json(
     proxy: str = "",
     timeout: int = 30,
     provider_name: str = "API",
+    raise_for_json_error: bool = True,
 ) -> dict[str, Any]:
     """Send an HTTP GET request and return parsed JSON or raise ProviderApiError."""
     req = urllib.request.Request(url, method="GET", headers=dict(headers or {}))
@@ -334,7 +335,8 @@ def get_json(
 
     data = json.loads(raw)
     if isinstance(data, dict):
-        _raise_for_json_error(data, provider_name=provider_name)
+        if raise_for_json_error:
+            _raise_for_json_error(data, provider_name=provider_name)
         return data
     raise ProviderApiError("invalid_response", "API 未返回 JSON 对象", http_status=503, provider=provider_name)
 

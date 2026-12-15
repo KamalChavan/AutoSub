@@ -9,7 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from src.cache import ResultCache, make_cache_key
-from src.http_client import ProviderApiError, get_json
+from src.http_client import ProviderApiError, _parse_retry_after_header, _raise_for_json_error, get_json
 
 _NAMESPACE = "background"
 _PENDING = {"queued", "in_progress"}
@@ -39,17 +39,34 @@ def _job_error(response: dict[str, Any], provider: str) -> ProviderApiError:
         error = {"message": str(error)}
     status = response["status"]
     code = error.get("status") or error.get("code") or error.get("reason") or f"background_{status}"
+    error_type = str(error.get("type") or "")
+    retry_after = _parse_retry_after_header(error.get("headers"))
     http_status = {
         "INVALID_ARGUMENT": 400, "3": 400,
         "NOT_FOUND": 404, "5": 404,
-        "RESOURCE_EXHAUSTED": 429, "8": 429,
+        "RESOURCE_EXHAUSTED": 429, "8": 429, "RATE_LIMIT_EXCEEDED": 429,
         "UNIMPLEMENTED": 501, "12": 501,
-        "INTERNAL": 500, "13": 500,
-        "UNAVAILABLE": 503, "14": 503,
+        "INTERNAL": 500, "13": 500, "SERVER_ERROR": 500,
+        "UNAVAILABLE": 503, "14": 503, "SERVER_IS_OVERLOADED": 503, "SERVICE_UNAVAILABLE_ERROR": 503,
         "DEADLINE_EXCEEDED": 504, "4": 504,
-    }.get(str(code).upper())
+    }.get(str(code).upper()) or {
+        "SERVICE_UNAVAILABLE_ERROR": 503,
+        "SERVER_ERROR": 500,
+        "RATE_LIMIT_EXCEEDED": 429,
+    }.get(error_type.upper())
     message = error.get("message") or f"后台任务状态为 {status}：{response.get('id', '未知 ID')}"
-    return ProviderApiError(str(code), str(message), http_status=http_status, provider=provider)
+    return ProviderApiError(
+        str(code),
+        str(message),
+        http_status=http_status,
+        provider=provider,
+        retry_after=retry_after,
+        error_type=error_type,
+    )
+
+
+def _poll_get_json(url: str, **kwargs: Any) -> dict[str, Any]:
+    return get_json(url, raise_for_json_error=False, **kwargs)
 
 
 class BackgroundRequests:
@@ -68,7 +85,7 @@ class BackgroundRequests:
         self.cache = cache
         self.sleep = sleep_fn
         self.emit = progress_fn or (lambda _message: None)
-        self.get = get_fn or get_json
+        self.get = get_fn or _poll_get_json
         self._jobs: dict[str, dict[str, Any]] = {}
 
     def _change(self, key: str, previous: dict | None, current: dict | None) -> bool:
@@ -169,6 +186,8 @@ class BackgroundRequests:
                 break
             try:
                 response = self.get(status_url, timeout=poll_timeout, **opts)
+                if not response.get("status") and response.get("error") is not None:
+                    _raise_for_json_error(response, provider_name=provider_name)
             except ProviderApiError as error:
                 if error.http_status == 404:
                     missing_polls += 1

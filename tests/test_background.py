@@ -177,3 +177,70 @@ class TestBackgroundTranslation(unittest.TestCase):
                 ]), 0)
                 self.assertTrue(post.call_args.args[1]["background"])
             self.assertIn("你好。\nHello.", output.read_text(encoding="utf-8"))
+
+    def test_failed_openai_job_with_overload_error_clears_cache_and_retries_fresh_job(self):
+        import json
+
+        class FakeHttpResp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        post = Mock(side_effect=[
+            {"id": "resp_failed", "status": "queued"},
+            {"id": "resp_ok", "status": "queued"},
+        ])
+        fake_opener = Mock()
+        fake_opener.open.side_effect = [
+            FakeHttpResp({
+                "id": "resp_failed",
+                "status": "failed",
+                "error": {
+                    "type": "service_unavailable_error",
+                    "code": "server_is_overloaded",
+                    "headers": {"retry-after": "6"},
+                    "message": "Our servers are currently overloaded. Please try again later.",
+                },
+            }),
+            FakeHttpResp({
+                "id": "resp_ok",
+                "status": "completed",
+                "output_text": '{"keep": [[1, "你好。"]]}',
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cache.db"
+            cache = ResultCache(db)
+            translator = SubtitleTranslator(
+                models=["openai/gpt-6.2-sol"],
+                retry_503=3,
+                providers_map={"openai": ProviderSettings("openai", "openai", "openai-test", "https://api.example/v1")},
+                post_fn=post,
+                sleep_fn=lambda _: None,
+                cache=cache,
+                background=True,
+                background_timeout_seconds=60,
+                background_poll_interval_seconds=1,
+            )
+            with patch("src.http_client._build_opener", return_value=fake_opener):
+                res, _spec, _elapsed = translator._call_json_with_fallback(
+                    system_prompt="system",
+                    user_prompt="input",
+                    task_label="test",
+                    action_desc="翻译",
+                )
+
+            self.assertEqual(res.parsed, {"keep": [[1, "你好。"]]})
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(fake_opener.open.call_count, 2)
+            self.assertNotIn("background", cache.stats()["by_namespace"])
